@@ -1,7 +1,8 @@
 -- ============================================================================
--- ANIME ADVENTURES: UNIFIED RAYFIELD HUB (v1.4)
--- Modules: Auto-TP, Auto-Find Team, Numeric Auto-Captcha, Macro Recorder & JSON,
---          Smart Path-Percentage + Elevated Cliff Detection, Discord Webhook, Anti-AFK
+-- ANIME ADVENTURES: UNIFIED RAYFIELD HUB (v1.5)
+-- Modules: Lobby Auto-TP, Summer Event (Summer Hunt Portal + Card Picker),
+--          Smart Path-Percentage + Elevated Cliff Detection, Macro Recorder & JSON,
+--          Numeric Auto-Captcha, Discord Webhook, Anti-AFK
 -- ============================================================================
 
 local Players = game:GetService("Players")
@@ -29,6 +30,12 @@ local Config = {
     AutoFindTeam = true,
     MinTeamPlayers = 1,
     MaxTeamPlayers = 4,
+
+    -- Summer Event (Update 21: Summer Hunt)
+    SummerEnabled = false,
+    SummerJoinMode = "Find Match",      -- "Find Match" (Matchmaking) or "Play Here" (Solo/Local Portal)
+    AutoSummerCards = true,             -- Auto-vote on Summer Hunt wave cards & weather shifts
+    SummerCardStrategy = "Highest SummerPearls %", -- "Highest SummerPearls %", "Safest / Buffs Only", "Avoid Tsunami"
 
     -- In-Game Macro & Smart Path Auto-Place
     MacroEnabled = false,
@@ -374,7 +381,7 @@ end
 
 local function runLobbyLoop()
     while true do
-        if Config.LobbyEnabled and game.PlaceId == LOBBY_PLACE_ID and not solvingCaptcha then
+        if Config.LobbyEnabled and not Config.SummerEnabled and game.PlaceId == LOBBY_PLACE_ID and not solvingCaptcha then
             local pod = findTargetPod(Config.TargetZone)
             if pod then
                 teleportToPart(pod)
@@ -384,6 +391,187 @@ local function runLobbyLoop()
             end
         end
         task.wait(2)
+    end
+end
+
+-- ============================================================================
+-- 5B. SUMMER EVENT (UPDATE 21: SUMMER HUNT PORTAL TP, MATCHMAKING & CARD PICKER)
+-- ============================================================================
+local SummerStatusLabel = nil
+
+local function updateSummerStatus(text)
+    if SummerStatusLabel then
+        pcall(function()
+            SummerStatusLabel:Set("Summer Status: " .. text)
+        end)
+    end
+end
+
+-- Locates the Summer Event / Summer Hunt portal pad in the lobby or event ship
+local function findSummerEventPortal()
+    local searchRoots = {
+        workspace:FindFirstChild("_LOBBIES"),
+        workspace:FindFirstChild("Lobbies"),
+        workspace:FindFirstChild("Event"),
+        workspace:FindFirstChild("Summer"),
+        workspace
+    }
+
+    local fallbackPad = nil
+
+    for _, root in ipairs(searchRoots) do
+        if root then
+            for _, obj in ipairs(root:GetDescendants()) do
+                local lowerName = obj.Name:lower()
+
+                -- Check object names for summer portal/pad identifiers
+                if lowerName:find("summer") and (lowerName:find("portal") or lowerName:find("hunt") or lowerName:find("pad") or lowerName:find("lobby") or lowerName:find("entrance")) then
+                    if obj:IsA("BasePart") then
+                        return obj
+                    elseif obj:IsA("Model") then
+                        local pad = obj.PrimaryPart or obj:FindFirstChildWhichIsA("BasePart", true)
+                        if pad then return pad end
+                    end
+                end
+
+                -- Check SurfaceGui / BillboardGui signs ("Summer Event", "Summer Hunt")
+                if obj:IsA("TextLabel") and obj.Text ~= "" then
+                    local txt = obj.Text:lower()
+                    if txt:find("summer event") or txt:find("summer hunt") then
+                        local container = obj:FindFirstAncestorWhichIsA("Model") or obj:FindFirstAncestorWhichIsA("BasePart")
+                        if container then
+                            if container:IsA("BasePart") then
+                                fallbackPad = container
+                            else
+                                local pad = container.PrimaryPart or container:FindFirstChildWhichIsA("BasePart", true)
+                                if pad then fallbackPad = pad end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    return fallbackPad
+end
+
+-- Clicks either "Find Match" or "Play Here" on the Summer Event portal prompt
+local function handleSummerPortalPrompt()
+    local targetButtonText = Config.SummerJoinMode:lower() -- "find match" or "play here"
+    local clicked = false
+
+    for _, obj in ipairs(PlayerGui:GetDescendants()) do
+        if obj:IsA("TextButton") and obj.Visible then
+            local btnTxt = obj.Text:lower()
+            if btnTxt:find(targetButtonText) then
+                clickGuiButton(obj)
+                clicked = true
+                updateSummerStatus("Clicked '" .. Config.SummerJoinMode .. "'")
+                break
+            end
+        end
+    end
+
+    -- Fallback: check if a RemoteEvent/RemoteFunction handles Summer Hunt matchmaking directly
+    if not clicked then
+        local c2s = getEndpoints()
+        if c2s then
+            for _, remote in ipairs(c2s:GetChildren()) do
+                local rName = remote.Name:lower()
+                if rName:find("summer") or rName:find("event") or rName:find("matchmaking") then
+                    pcall(function()
+                        if remote:IsA("RemoteFunction") then
+                            remote:InvokeServer("summer_hunt", Config.SummerJoinMode == "Find Match")
+                        elseif remote:IsA("RemoteEvent") then
+                            remote:FireServer("summer_hunt", Config.SummerJoinMode == "Find Match")
+                        end
+                    end)
+                end
+            end
+        end
+    end
+
+    return clicked
+end
+
+-- Auto-selects Summer Hunt wave cards and weather shifts mid-run
+local function handleSummerWaveCards()
+    if not Config.AutoSummerCards then return end
+
+    local cardButtons = {}
+    for _, obj in ipairs(PlayerGui:GetDescendants()) do
+        if obj:IsA("GuiButton") and obj.Visible then
+            local combinedText = obj.Text:lower()
+            for _, child in ipairs(obj:GetDescendants()) do
+                if child:IsA("TextLabel") and child.Visible then
+                    combinedText = combinedText .. " " .. child.Text:lower()
+                end
+            end
+
+            -- Detect Summer Hunt card / weather voting UI
+            if combinedText:find("summerpearls") or combinedText:find("summer pearls")
+                or combinedText:find("tsunami") or combinedText:find("rising tide") or combinedText:find("low tide")
+                or combinedText:find("resistant enemies") or combinedText:find("enemy speed") or combinedText:find("enemy health")
+                or combinedText:find("cooldown") then
+
+                local pearlBonus = tonumber(combinedText:match("%+(%d+)%%")) or 0
+                local isDangerous = combinedText:find("tsunami") or combinedText:find("inferno") or combinedText:find("storm")
+                local isBuff = combinedText:find("cooldown") or combinedText:find("damage") or combinedText:find("low tide") or combinedText:find("range")
+
+                local score = pearlBonus
+                if Config.SummerCardStrategy == "Safest / Buffs Only" then
+                    score = isBuff and (100 + pearlBonus) or (isDangerous and -100 or (20 - pearlBonus))
+                elseif Config.SummerCardStrategy == "Avoid Tsunami" then
+                    score = isDangerous and -100 or pearlBonus
+                end
+
+                table.insert(cardButtons, { btn = obj, score = score, label = combinedText:sub(1, 35) })
+            end
+        end
+    end
+
+    if #cardButtons >= 2 then
+        table.sort(cardButtons, function(a, b) return a.score > b.score end)
+        clickGuiButton(cardButtons[1].btn)
+        updateSummerStatus("Picked Card (" .. Config.SummerCardStrategy .. ")")
+        task.wait(1.5)
+    end
+end
+
+local function teleportToSummerPortalOnce()
+    local portal = findSummerEventPortal()
+    if portal then
+        teleportToPart(portal)
+        -- Trigger ProximityPrompt if the portal uses one
+        for _, desc in ipairs(portal.Parent:GetDescendants()) do
+            if desc:IsA("ProximityPrompt") and fireproximityprompt then
+                pcall(fireproximityprompt, desc)
+            end
+        end
+        updateSummerStatus("Teleported to Summer Portal")
+        return true
+    else
+        updateSummerStatus("Summer Portal not found in workspace")
+        return false
+    end
+end
+
+local function runSummerEventLoop()
+    while true do
+        if Config.SummerEnabled and not solvingCaptcha then
+            if game.PlaceId == LOBBY_PLACE_ID then
+                local found = teleportToSummerPortalOnce()
+                if found then
+                    task.wait(1.0)
+                    handleSummerPortalPrompt()
+                    task.wait(4.0)
+                end
+            else
+                handleSummerWaveCards()
+            end
+        end
+        task.wait(1.5)
     end
 end
 
@@ -627,19 +815,15 @@ local function isPositionOccupiedByUnit(pos, minSpacing)
     return false
 end
 
--- Scans radially around the path % point for flat, elevated cliff/hill ledges
 local function findElevatedCliffPosition(centerPos, forwardDir, searchRadius, copyIndex)
     local rayParams = buildPlacementRaycastParams()
-
-    -- Determine baseline road elevation directly beneath centerPos
     local baseRay = workspace:Raycast(centerPos + Vector3.new(0, 10, 0), Vector3.new(0, -25, 0), rayParams)
     local roadY = baseRay and baseRay.Position.Y or centerPos.Y
 
     local validCliffSpots = {}
-    local minCliffHeight = 3.5 -- Minimum studs above track to qualify as a hill/cliff
-    local maxCliffHeight = 32  -- Ignore skyboxes or unreachable rooftops
+    local minCliffHeight = 3.5
+    local maxCliffHeight = 32
 
-    -- Concentric ring scan (rings at 4, 8, 12... studs out up to searchRadius)
     for radius = 4, searchRadius, 4 do
         local angleStep = math.max(15, math.floor(360 / (radius * 1.5)))
         for angleDeg = 0, 345, angleStep do
@@ -650,7 +834,7 @@ local function findElevatedCliffPosition(centerPos, forwardDir, searchRadius, co
 
             if hit and hit.Instance and hit.Instance.CanCollide then
                 local heightDiff = hit.Position.Y - roadY
-                local isFlatTop = hit.Normal.Y >= 0.90 -- Reject steep vertical cliff walls
+                local isFlatTop = hit.Normal.Y >= 0.90
                 local partName = hit.Instance.Name:lower()
                 local isExplicitHill = partName:find("hill") or partName:find("cliff") or partName:find("high")
 
@@ -668,7 +852,6 @@ local function findElevatedCliffPosition(centerPos, forwardDir, searchRadius, co
     end
 
     if #validCliffSpots > 0 then
-        -- Sort by explicit hill parts first, then closest to the chosen path percentage
         table.sort(validCliffSpots, function(a, b)
             if a.priority ~= b.priority then
                 return a.priority < b.priority
@@ -720,7 +903,6 @@ local function getCFrameAtPathPercentage(waypoints, percent, copyIndex, isHillUn
         end
     end
 
-    -- 1. If unit is Hill / Air / Cliff-type and SmartCliffSearch is active, search elevated ledges first
     if isHillUnit and Config.SmartCliffSearch then
         local cliffCFrame, foundCliff = findElevatedCliffPosition(pointOnPath, forwardDir, Config.CliffSearchRadius, copyIndex)
         if foundCliff and cliffCFrame then
@@ -728,7 +910,6 @@ local function getCFrameAtPathPercentage(waypoints, percent, copyIndex, isHillUn
         end
     end
 
-    -- 2. Ground Placement (or Hybrid fallback if no cliff exists near that path %)
     local rightDir = forwardDir:Cross(Vector3.new(0, 1, 0)).Unit
     local sideSign = (copyIndex % 2 == 0) and 1 or -1
     local alongJitter = ((copyIndex - 1) * 1.8) - 2.5
@@ -747,9 +928,7 @@ local function getCFrameAtPathPercentage(waypoints, percent, copyIndex, isHillUn
     return CFrame.lookAt(placementPos, placementPos + forwardDir), false
 end
 
--- Detects whether a unit UUID/slot is an Air/Hill/Cliff unit by inspecting UI badges & unit data
 local function detectUnitPlacementType(slotContainer, unitUUID)
-    -- Check UI descendants inside the hotbar slot (icons, labels, attributes)
     if slotContainer then
         for _, desc in ipairs(slotContainer:GetDescendants()) do
             local n = desc.Name:lower()
@@ -764,12 +943,11 @@ local function detectUnitPlacementType(slotContainer, unitUUID)
             end
         end
         local attrType = slotContainer:GetAttribute("PlacementType") or slotContainer:GetAttribute("UnitType")
-        if attrType and tostring(attrType):lower():find("hill") or tostring(attrType):lower():find("air") then
+        if attrType and (tostring(attrType):lower():find("hill") or tostring(attrType):lower():find("air")) then
             return true
         end
     end
 
-    -- Check ReplicatedStorage unit definition tables/folders if exposed
     for _, folderName in ipairs({"Units", "UnitData", "units", "shared"}) do
         local folder = ReplicatedStorage:FindFirstChild(folderName)
         if folder then
@@ -862,7 +1040,7 @@ local function scrapeMatchSummary()
             local lower = obj.Text:lower()
             if lower == "victory" or lower == "defeat" or lower:find("stage cleared") then
                 outcome = obj.Text
-            elseif obj.Text:match("^%+%d+") or lower:find("gems") or lower:find("gold") or lower:find("exp") then
+            elseif obj.Text:match("^%+%d+") or lower:find("gems") or lower:find("gold") or lower:find("exp") or lower:find("pearl") then
                 if #obj.Text <= 40 then
                     table.insert(rewardsList, obj.Text)
                 end
@@ -1032,13 +1210,16 @@ local function checkReplayScreen()
                     local activeModeInfo = (#RecordedActions > 0 and Config.MacroMode ~= "Smart Path %")
                         and ("JSON: " .. Config.SelectedMacroName)
                         or ("Smart Path (" .. tostring(Config.PathPercent) .. "% • Cliff: " .. (Config.SmartCliffSearch and "ON" or "OFF") .. ")")
+                    local stageInfo = Config.SummerEnabled
+                        and ("Summer Event — Summer Hunt (" .. Config.SummerJoinMode .. ")")
+                        or (Config.WorldName .. " (Act " .. Config.ActNumber .. " • " .. Config.Difficulty .. ")")
 
                     task.spawn(sendDiscordWebhook,
                         "Anime Adventures — " .. outcome,
                         "Run #" .. tostring(TotalRunsCompleted) .. " has finished.",
                         embedColor,
                         {
-                            { name = "Stage", value = Config.WorldName .. " (Act " .. Config.ActNumber .. " • " .. Config.Difficulty .. ")", inline = true },
+                            { name = "Stage / Mode", value = stageInfo, inline = true },
                             { name = "Wave Reached", value = tostring(waveReached), inline = true },
                             { name = "Clear Time", value = string.format("%dm %02ds", mins, secs), inline = true },
                             { name = "Placement Mode", value = activeModeInfo, inline = true },
@@ -1089,7 +1270,7 @@ local Rayfield = loadstring(game:HttpGet("https://sirius.menu/rayfield"))()
 local Window = Rayfield:CreateWindow({
     Name = "Anime Adventures | Unified Hub",
     LoadingTitle = "Anime Adventures Suite",
-    LoadingSubtitle = "Auto-TP • Team Finder • Numeric Captcha • Smart Path + Cliff • Webhook",
+    LoadingSubtitle = "Auto-TP • Summer Event • Numeric Captcha • Smart Path + Cliff • Webhook",
     ConfigurationSaving = {
         Enabled = true,
         FolderName = "AA_Unified_Hub",
@@ -1167,7 +1348,81 @@ LobbyTab:CreateDropdown({
     end
 })
 
--- TAB 2: MACRO & FARMING
+-- TAB 2: SUMMER EVENT (UPDATE 21: SUMMER HUNT)
+local SummerTab = Window:CreateTab("Summer Event", 4483362458)
+
+SummerTab:CreateSection("Summer Hunt Portal & Queue")
+
+SummerStatusLabel = SummerTab:CreateLabel("Summer Status: Idle")
+
+SummerTab:CreateToggle({
+    Name = "Auto-Farm Summer Event (TP & Queue Loop)",
+    CurrentValue = Config.SummerEnabled,
+    Flag = "SummerEnabled",
+    Callback = function(Value)
+        Config.SummerEnabled = Value
+        if Value then
+            Config.LobbyEnabled = false
+            updateSummerStatus("Active — Searching for Summer Portal...")
+        else
+            updateSummerStatus("Idle")
+        end
+    end
+})
+
+SummerTab:CreateDropdown({
+    Name = "Summer Portal Queue Mode",
+    Options = {"Find Match", "Play Here"},
+    CurrentOption = {Config.SummerJoinMode},
+    MultipleOptions = false,
+    Flag = "SummerJoinMode",
+    Callback = function(Options)
+        Config.SummerJoinMode = Options[1]
+    end
+})
+
+SummerTab:CreateButton({
+    Name = "Teleport to Summer Event Portal Now",
+    Callback = function()
+        if teleportToSummerPortalOnce() then
+            Rayfield:Notify({
+                Title = "Summer Event",
+                Content = "Teleported to the Summer Hunt portal!",
+                Duration = 3
+            })
+        else
+            Rayfield:Notify({
+                Title = "Portal Not Found",
+                Content = "Make sure you are in the Lobby (PlaceId 8304191830).",
+                Duration = 4
+            })
+        end
+    end
+})
+
+SummerTab:CreateSection("Summer Hunt Mid-Run Card & Weather Automation")
+
+SummerTab:CreateToggle({
+    Name = "Auto-Pick Summer Hunt Wave Cards & Weather",
+    CurrentValue = Config.AutoSummerCards,
+    Flag = "AutoSummerCards",
+    Callback = function(Value)
+        Config.AutoSummerCards = Value
+    end
+})
+
+SummerTab:CreateDropdown({
+    Name = "Card & Weather Priority",
+    Options = {"Highest SummerPearls %", "Safest / Buffs Only", "Avoid Tsunami"},
+    CurrentOption = {Config.SummerCardStrategy},
+    MultipleOptions = false,
+    Flag = "SummerCardStrategy",
+    Callback = function(Options)
+        Config.SummerCardStrategy = Options[1]
+    end
+})
+
+-- TAB 3: MACRO & FARMING
 local MacroTab = Window:CreateTab("Macro & Farming", 4483362458)
 
 MacroTab:CreateSection("Smart Path Auto-Place (Ground & Elevated Cliffs)")
@@ -1360,7 +1615,7 @@ MacroTab:CreateSlider({
     end
 })
 
--- TAB 3: SECURITY & CAPTCHA
+-- TAB 4: SECURITY & CAPTCHA
 local SecurityTab = Window:CreateTab("Security & Captcha", 4483362458)
 
 SecurityTab:CreateSection("Numeric Captcha Solver")
@@ -1399,7 +1654,7 @@ SecurityTab:CreateToggle({
     end
 })
 
--- TAB 4: DISCORD WEBHOOK
+-- TAB 5: DISCORD WEBHOOK
 local WebhookTab = Window:CreateTab("Discord Webhook", 4483362458)
 
 WebhookTab:CreateSection("Connection & Alerts")
@@ -1465,7 +1720,7 @@ WebhookTab:CreateButton({
             "Your Discord Webhook is connected and working properly.",
             5793266,
             {
-                { name = "Selected Stage", value = Config.WorldName .. " (Act " .. Config.ActNumber .. ")", inline = true },
+                { name = "Selected Stage", value = Config.SummerEnabled and "Summer Event (Summer Hunt)" or (Config.WorldName .. " (Act " .. Config.ActNumber .. ")"), inline = true },
                 { name = "Path Placement", value = tostring(Config.PathPercent) .. "% (Cliff Search: " .. (Config.SmartCliffSearch and "ON" or "OFF") .. ")", inline = true }
             }
         )
@@ -1491,6 +1746,7 @@ WebhookTab:CreateButton({
 task.spawn(initCaptchaWatcher)
 task.spawn(initMacroRecorderHook)
 task.spawn(runLobbyLoop)
+task.spawn(runSummerEventLoop)
 task.spawn(runMatchLoop)
 
 Rayfield:LoadConfiguration()
