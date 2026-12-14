@@ -1,8 +1,8 @@
 -- ============================================================================
--- ANIME ADVENTURES: UNIFIED RAYFIELD HUB (v1.5)
--- Modules: Lobby Auto-TP, Summer Event (Summer Hunt Portal + Card Picker),
---          Smart Path-Percentage + Elevated Cliff Detection, Macro Recorder & JSON,
---          Numeric Auto-Captcha, Discord Webhook, Anti-AFK
+-- ANIME ADVENTURES: UNIFIED RAYFIELD HUB (v1.7)
+-- Modules: 3 Events Tab (Summer Event, Misty Village, Infinity Mansion) + Inventory Portals,
+--          Lobby Auto-TP, Smart Path-Percentage + Elevated Cliff Detection,
+--          Macro Recorder & JSON, Numeric Auto-Captcha, Discord Webhook, Anti-AFK, Auto-Reload
 -- ============================================================================
 
 local Players = game:GetService("Players")
@@ -16,6 +16,7 @@ local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
 
 local LOBBY_PLACE_ID = 8304191830
 local MACRO_FOLDER = "AA_Unified_Hub/Macros"
+local GITHUB_RAW_URL = "https://raw.githubusercontent.com/K4is3l/aa_unifieda/refs/heads/main/AA_Unified.lua"
 
 -- ============================================================================
 -- STATE & CONFIGURATION (Persisted via Rayfield ConfigurationSaving)
@@ -31,11 +32,28 @@ local Config = {
     MinTeamPlayers = 1,
     MaxTeamPlayers = 4,
 
-    -- Summer Event (Update 21: Summer Hunt)
+    -- Event 1: Summer Event (Summer Hunt)
     SummerEnabled = false,
-    SummerJoinMode = "Find Match",      -- "Find Match" (Matchmaking) or "Play Here" (Solo/Local Portal)
-    AutoSummerCards = true,             -- Auto-vote on Summer Hunt wave cards & weather shifts
+    SummerQueueMode = "Find Match",     -- "Find Match", "Play Here", "Find Match -> Play Here"
+    AutoSummerCards = true,
     SummerCardStrategy = "Highest SummerPearls %", -- "Highest SummerPearls %", "Safest / Buffs Only", "Avoid Tsunami"
+
+    -- Event 2: Misty Village (Update 21.5)
+    MistyEnabled = false,
+    MistyQueueMode = "Find Match",      -- "Find Match", "Play Here", "Find Match -> Play Here"
+    MistyTimePriority = "Prioritize Night", -- "Prioritize Night", "Day Only", "Night Only", "Any"
+
+    -- Event 3: Infinity Mansion (Rooms 1-100)
+    MansionEnabled = false,
+    MansionQueueMode = "Find Match",    -- "Find Match", "Play Here", "Find Match -> Play Here"
+
+    -- Inventory Portal Opener (Explosion Mage / Sky Island Portals)
+    AutoInventoryPortal = false,
+    InventoryPortalType = "Explosion Mage Portal", -- "Explosion Mage Portal", "Sky Island Portal", "Any Event Portal"
+    InventoryPortalStartMode = "Start Solo",       -- "Start Solo", "Wait for Players"
+
+    -- Shared Event Queue Settings
+    QueueFallbackDelay = 6,
 
     -- In-Game Macro & Smart Path Auto-Place
     MacroEnabled = false,
@@ -52,10 +70,11 @@ local Config = {
     MaxUpgradeWave = 15,
     MacroLoopDelay = 1.0,
 
-    -- Security & Captcha
+    -- Security, Captcha & Teleport Persistence
     AutoCaptcha = true,
     CaptchaDelay = 0.5,
     AntiAFK = true,
+    AutoExecuteOnTeleport = true,
 
     -- Discord Webhook
     WebhookEnabled = false,
@@ -64,6 +83,30 @@ local Config = {
     NotifyCaptcha = true,
     PingUserID = ""
 }
+
+-- ============================================================================
+-- 0. TELEPORT PERSISTENCE (QUEUE ON TELEPORT)
+-- ============================================================================
+local function registerTeleportAutoReload()
+    if not Config.AutoExecuteOnTeleport then return end
+    local queueFunc = (syn and syn.queue_on_teleport)
+        or queue_on_teleport
+        or (fluxus and fluxus.queue_on_teleport)
+
+    if queueFunc then
+        pcall(function()
+            local loaderSnippet = string.format(
+                'task.wait(2); loadstring(game:HttpGet("%s?v=" .. tostring(os.time())))()',
+                GITHUB_RAW_URL
+            )
+            queueFunc(loaderSnippet)
+        end)
+    end
+end
+
+LocalPlayer.OnTeleport:Connect(function()
+    registerTeleportAutoReload()
+end)
 
 -- ============================================================================
 -- 1. ANTI-AFK PROTECTION
@@ -320,6 +363,10 @@ local function getEndpoints()
     return endpoints:FindFirstChild("client_to_server")
 end
 
+local function isAnyEventActive()
+    return Config.SummerEnabled or Config.MistyEnabled or Config.MansionEnabled or Config.AutoInventoryPortal
+end
+
 local function findTargetPod(zoneKeyword)
     local lobbyFolder = workspace:FindFirstChild("_LOBBIES") or workspace:FindFirstChild("Lobbies") or workspace
     local bestPod = nil
@@ -381,7 +428,7 @@ end
 
 local function runLobbyLoop()
     while true do
-        if Config.LobbyEnabled and not Config.SummerEnabled and game.PlaceId == LOBBY_PLACE_ID and not solvingCaptcha then
+        if Config.LobbyEnabled and not isAnyEventActive() and game.PlaceId == LOBBY_PLACE_ID and not solvingCaptcha then
             local pod = findTargetPod(Config.TargetZone)
             if pod then
                 teleportToPart(pod)
@@ -395,121 +442,270 @@ local function runLobbyLoop()
 end
 
 -- ============================================================================
--- 5B. SUMMER EVENT (UPDATE 21: SUMMER HUNT PORTAL TP, MATCHMAKING & CARD PICKER)
+-- 5B. EVENTS ENGINE: SUMMER EVENT, MISTY VILLAGE, INFINITY MANSION & PORTAL ITEMS
 -- ============================================================================
-local SummerStatusLabel = nil
+local EventStatusLabel = nil
 
-local function updateSummerStatus(text)
-    if SummerStatusLabel then
+local function updateEventStatus(text)
+    if EventStatusLabel then
         pcall(function()
-            SummerStatusLabel:Set("Summer Status: " .. text)
+            EventStatusLabel:Set("Event Status: " .. text)
         end)
     end
 end
 
--- Locates the Summer Event / Summer Hunt portal pad in the lobby or event ship
-local function findSummerEventPortal()
+local function findLobbyPortalByKeywords(keywords, preferNight)
     local searchRoots = {
         workspace:FindFirstChild("_LOBBIES"),
         workspace:FindFirstChild("Lobbies"),
         workspace:FindFirstChild("Event"),
-        workspace:FindFirstChild("Summer"),
+        workspace:FindFirstChild("Portals"),
         workspace
     }
 
-    local fallbackPad = nil
+    local candidates = {}
 
     for _, root in ipairs(searchRoots) do
         if root then
             for _, obj in ipairs(root:GetDescendants()) do
                 local lowerName = obj.Name:lower()
+                local matchedKeyword = false
 
-                -- Check object names for summer portal/pad identifiers
-                if lowerName:find("summer") and (lowerName:find("portal") or lowerName:find("hunt") or lowerName:find("pad") or lowerName:find("lobby") or lowerName:find("entrance")) then
-                    if obj:IsA("BasePart") then
-                        return obj
-                    elseif obj:IsA("Model") then
-                        local pad = obj.PrimaryPart or obj:FindFirstChildWhichIsA("BasePart", true)
-                        if pad then return pad end
+                for _, kw in ipairs(keywords) do
+                    if lowerName:find(kw) then
+                        matchedKeyword = true
+                        break
                     end
                 end
 
-                -- Check SurfaceGui / BillboardGui signs ("Summer Event", "Summer Hunt")
+                local signText = ""
                 if obj:IsA("TextLabel") and obj.Text ~= "" then
-                    local txt = obj.Text:lower()
-                    if txt:find("summer event") or txt:find("summer hunt") then
+                    local t = obj.Text:lower()
+                    for _, kw in ipairs(keywords) do
+                        if t:find(kw) then
+                            matchedKeyword = true
+                            signText = t
+                            break
+                        end
+                    end
+                end
+
+                if matchedKeyword then
+                    local targetPart = nil
+                    if obj:IsA("BasePart") then
+                        targetPart = obj
+                    elseif obj:IsA("Model") then
+                        targetPart = obj.PrimaryPart or obj:FindFirstChildWhichIsA("BasePart", true)
+                    elseif obj:IsA("TextLabel") then
                         local container = obj:FindFirstAncestorWhichIsA("Model") or obj:FindFirstAncestorWhichIsA("BasePart")
                         if container then
-                            if container:IsA("BasePart") then
-                                fallbackPad = container
-                            else
-                                local pad = container.PrimaryPart or container:FindFirstChildWhichIsA("BasePart", true)
-                                if pad then fallbackPad = pad end
+                            targetPart = container:IsA("BasePart") and container or (container.PrimaryPart or container:FindFirstChildWhichIsA("BasePart", true))
+                        end
+                    end
+
+                    if targetPart then
+                        local score = 1
+                        local fullContext = (lowerName .. " " .. signText)
+                        if fullContext:find("portal") or fullContext:find("entrance") or fullContext:find("pad") or fullContext:find("lobby") then
+                            score += 5
+                        end
+                        if preferNight ~= nil then
+                            local isNight = fullContext:find("night") ~= nil
+                            local isDay = fullContext:find("day") ~= nil
+                            if preferNight == true and isNight then
+                                score += 10
+                            elseif preferNight == false and isDay then
+                                score += 10
                             end
                         end
+                        table.insert(candidates, { part = targetPart, score = score, context = fullContext })
                     end
                 end
             end
         end
     end
 
-    return fallbackPad
+    if #candidates > 0 then
+        table.sort(candidates, function(a, b) return a.score > b.score end)
+        return candidates[1].part
+    end
+    return nil
 end
 
--- Clicks either "Find Match" or "Play Here" on the Summer Event portal prompt
-local function handleSummerPortalPrompt()
-    local targetButtonText = Config.SummerJoinMode:lower() -- "find match" or "play here"
-    local clicked = false
-
+local function clickPortalPromptChoice(choiceText)
+    local targetLower = choiceText:lower()
     for _, obj in ipairs(PlayerGui:GetDescendants()) do
-        if obj:IsA("TextButton") and obj.Visible then
-            local btnTxt = obj.Text:lower()
-            if btnTxt:find(targetButtonText) then
+        if (obj:IsA("TextButton") or obj:IsA("ImageButton")) and obj.Visible then
+            local combined = obj:IsA("TextButton") and obj.Text:lower() or obj.Name:lower()
+            for _, child in ipairs(obj:GetDescendants()) do
+                if child:IsA("TextLabel") and child.Visible then
+                    combined = combined .. " " .. child.Text:lower()
+                end
+            end
+            if combined:find(targetLower) then
                 clickGuiButton(obj)
-                clicked = true
-                updateSummerStatus("Clicked '" .. Config.SummerJoinMode .. "'")
+                return true
+            end
+        end
+    end
+    return false
+end
+
+local function executePortalQueueMode(eventLabel, queueMode, levelIdentifier)
+    if queueMode == "Play Here" then
+        if clickPortalPromptChoice("play here") then
+            updateEventStatus(eventLabel .. " — Selected 'Play Here'")
+            return true
+        end
+    elseif queueMode == "Find Match" then
+        if clickPortalPromptChoice("find match") then
+            updateEventStatus(eventLabel .. " — Searching via 'Find Match'...")
+            return true
+        end
+    elseif queueMode == "Find Match -> Play Here" then
+        if clickPortalPromptChoice("find match") then
+            updateEventStatus(eventLabel .. " — 'Find Match' (Fallback in " .. Config.QueueFallbackDelay .. "s)")
+            task.wait(Config.QueueFallbackDelay)
+            if game.PlaceId == LOBBY_PLACE_ID and not solvingCaptcha then
+                if clickPortalPromptChoice("play here") then
+                    updateEventStatus(eventLabel .. " — Switched to 'Play Here'")
+                end
+            end
+            return true
+        elseif clickPortalPromptChoice("play here") then
+            updateEventStatus(eventLabel .. " — Selected 'Play Here'")
+            return true
+        end
+    end
+
+    local c2s = getEndpoints()
+    if c2s and levelIdentifier then
+        local mmRemote = c2s:FindFirstChild("request_matchmaking") or c2s:FindFirstChild("request_join_lobby")
+        if mmRemote then
+            pcall(function()
+                if mmRemote:IsA("RemoteFunction") then
+                    mmRemote:InvokeServer(levelIdentifier, queueMode ~= "Play Here")
+                elseif mmRemote:IsA("RemoteEvent") then
+                    mmRemote:FireServer(levelIdentifier, queueMode ~= "Play Here")
+                end
+            end)
+        end
+    end
+
+    return false
+end
+
+local function teleportAndTriggerPortal(portalPart)
+    teleportToPart(portalPart)
+    if portalPart.Parent then
+        for _, desc in ipairs(portalPart.Parent:GetDescendants()) do
+            if desc:IsA("ProximityPrompt") and fireproximityprompt then
+                pcall(fireproximityprompt, desc)
+            end
+        end
+    end
+end
+
+local function openAndStartInventoryPortal()
+    local targetKeywords = {}
+    if Config.InventoryPortalType == "Explosion Mage Portal" then
+        targetKeywords = { "explosion", "megumin", "crimson" }
+    elseif Config.InventoryPortalType == "Sky Island Portal" then
+        targetKeywords = { "sky island", "skypiea", "sky_island", "sky" }
+    else
+        targetKeywords = { "portal" }
+    end
+
+    local itemsBtn = nil
+    for _, obj in ipairs(PlayerGui:GetDescendants()) do
+        if obj:IsA("GuiButton") and obj.Visible then
+            local combined = (obj:IsA("TextButton") and obj.Text:lower() or obj.Name:lower())
+            for _, child in ipairs(obj:GetDescendants()) do
+                if child:IsA("TextLabel") and child.Visible then
+                    combined = combined .. " " .. child.Text:lower()
+                end
+            end
+            if combined == "items" or combined == "inventory" then
+                itemsBtn = obj
                 break
             end
         end
     end
+    if itemsBtn then
+        clickGuiButton(itemsBtn)
+        task.wait(0.6)
+    end
 
-    -- Fallback: check if a RemoteEvent/RemoteFunction handles Summer Hunt matchmaking directly
-    if not clicked then
-        local c2s = getEndpoints()
-        if c2s then
-            for _, remote in ipairs(c2s:GetChildren()) do
-                local rName = remote.Name:lower()
-                if rName:find("summer") or rName:find("event") or rName:find("matchmaking") then
-                    pcall(function()
-                        if remote:IsA("RemoteFunction") then
-                            remote:InvokeServer("summer_hunt", Config.SummerJoinMode == "Find Match")
-                        elseif remote:IsA("RemoteEvent") then
-                            remote:FireServer("summer_hunt", Config.SummerJoinMode == "Find Match")
-                        end
-                    end)
+    local foundItemBtn = nil
+    for _, obj in ipairs(PlayerGui:GetDescendants()) do
+        if obj:IsA("GuiButton") and obj.Visible then
+            local textBlob = (obj:IsA("TextButton") and obj.Text:lower() or obj.Name:lower())
+            for _, child in ipairs(obj:GetDescendants()) do
+                if child:IsA("TextLabel") and child.Visible then
+                    textBlob = textBlob .. " " .. child.Text:lower()
                 end
             end
+            if textBlob:find("portal") then
+                for _, kw in ipairs(targetKeywords) do
+                    if textBlob:find(kw) then
+                        foundItemBtn = obj
+                        break
+                    end
+                end
+            end
+            if foundItemBtn then break end
         end
     end
 
-    return clicked
+    if foundItemBtn then
+        clickGuiButton(foundItemBtn)
+        updateEventStatus("Inventory Portal — Selected " .. Config.InventoryPortalType)
+        task.wait(0.6)
+
+        for _, obj in ipairs(PlayerGui:GetDescendants()) do
+            if obj:IsA("TextButton") and obj.Visible then
+                local t = obj.Text:lower()
+                if t == "use" or t == "open" or t:find("use portal") then
+                    clickGuiButton(obj)
+                    updateEventStatus("Inventory Portal — Opened Portal")
+                    task.wait(1.0)
+                    break
+                end
+            end
+        end
+
+        if Config.InventoryPortalStartMode == "Start Solo" then
+            for _, obj in ipairs(PlayerGui:GetDescendants()) do
+                if obj:IsA("TextButton") and obj.Visible then
+                    local t = obj.Text:lower()
+                    if t == "start" or t:find("start match") then
+                        clickGuiButton(obj)
+                        updateEventStatus("Inventory Portal — Started Solo")
+                        return true
+                    end
+                end
+            end
+        end
+        return true
+    end
+
+    updateEventStatus("Inventory Portal — None found in Items")
+    return false
 end
 
--- Auto-selects Summer Hunt wave cards and weather shifts mid-run
 local function handleSummerWaveCards()
     if not Config.AutoSummerCards then return end
 
     local cardButtons = {}
     for _, obj in ipairs(PlayerGui:GetDescendants()) do
         if obj:IsA("GuiButton") and obj.Visible then
-            local combinedText = obj.Text:lower()
+            local combinedText = obj:IsA("TextButton") and obj.Text:lower() or ""
             for _, child in ipairs(obj:GetDescendants()) do
                 if child:IsA("TextLabel") and child.Visible then
                     combinedText = combinedText .. " " .. child.Text:lower()
                 end
             end
 
-            -- Detect Summer Hunt card / weather voting UI
             if combinedText:find("summerpearls") or combinedText:find("summer pearls")
                 or combinedText:find("tsunami") or combinedText:find("rising tide") or combinedText:find("low tide")
                 or combinedText:find("resistant enemies") or combinedText:find("enemy speed") or combinedText:find("enemy health")
@@ -526,7 +722,7 @@ local function handleSummerWaveCards()
                     score = isDangerous and -100 or pearlBonus
                 end
 
-                table.insert(cardButtons, { btn = obj, score = score, label = combinedText:sub(1, 35) })
+                table.insert(cardButtons, { btn = obj, score = score })
             end
         end
     end
@@ -534,41 +730,84 @@ local function handleSummerWaveCards()
     if #cardButtons >= 2 then
         table.sort(cardButtons, function(a, b) return a.score > b.score end)
         clickGuiButton(cardButtons[1].btn)
-        updateSummerStatus("Picked Card (" .. Config.SummerCardStrategy .. ")")
+        updateEventStatus("Summer Hunt — Picked Wave Card (" .. Config.SummerCardStrategy .. ")")
         task.wait(1.5)
     end
 end
 
-local function teleportToSummerPortalOnce()
-    local portal = findSummerEventPortal()
+local function teleportToSummerPortalNow()
+    local portal = findLobbyPortalByKeywords({"summer event", "summer hunt", "summer_hunt", "summer"}, nil)
     if portal then
-        teleportToPart(portal)
-        -- Trigger ProximityPrompt if the portal uses one
-        for _, desc in ipairs(portal.Parent:GetDescendants()) do
-            if desc:IsA("ProximityPrompt") and fireproximityprompt then
-                pcall(fireproximityprompt, desc)
-            end
-        end
-        updateSummerStatus("Teleported to Summer Portal")
+        teleportAndTriggerPortal(portal)
+        updateEventStatus("Summer Event — Teleported to Portal")
         return true
-    else
-        updateSummerStatus("Summer Portal not found in workspace")
-        return false
     end
+    updateEventStatus("Summer Event — Portal not found in Lobby")
+    return false
 end
 
-local function runSummerEventLoop()
+local function teleportToMistyPortalNow()
+    local preferNight = nil
+    if Config.MistyTimePriority == "Prioritize Night" or Config.MistyTimePriority == "Night Only" then
+        preferNight = true
+    elseif Config.MistyTimePriority == "Day Only" then
+        preferNight = false
+    end
+    local portal = findLobbyPortalByKeywords({"misty village", "mist village", "misty", "mist_village"}, preferNight)
+    if portal then
+        teleportAndTriggerPortal(portal)
+        updateEventStatus("Misty Village — Teleported to Portal")
+        return true
+    end
+    updateEventStatus("Misty Village — Portal not found in Lobby")
+    return false
+end
+
+local function teleportToMansionPortalNow()
+    local portal = findLobbyPortalByKeywords({"infinity mansion", "mansion", "infinity_mansion"}, nil)
+    if portal then
+        teleportAndTriggerPortal(portal)
+        updateEventStatus("Infinity Mansion — Teleported to Portal")
+        return true
+    end
+    updateEventStatus("Infinity Mansion — Portal not found in Lobby")
+    return false
+end
+
+local function runEventsLoop()
     while true do
-        if Config.SummerEnabled and not solvingCaptcha then
-            if game.PlaceId == LOBBY_PLACE_ID then
-                local found = teleportToSummerPortalOnce()
-                if found then
-                    task.wait(1.0)
-                    handleSummerPortalPrompt()
+        if not solvingCaptcha then
+            if Config.SummerEnabled then
+                if game.PlaceId == LOBBY_PLACE_ID then
+                    if teleportToSummerPortalNow() then
+                        task.wait(0.9)
+                        executePortalQueueMode("Summer Event", Config.SummerQueueMode, "summer_hunt")
+                        task.wait(3.5)
+                    end
+                else
+                    handleSummerWaveCards()
+                end
+            elseif Config.MistyEnabled then
+                if game.PlaceId == LOBBY_PLACE_ID then
+                    if teleportToMistyPortalNow() then
+                        task.wait(0.9)
+                        executePortalQueueMode("Misty Village", Config.MistyQueueMode, "misty_village")
+                        task.wait(3.5)
+                    end
+                end
+            elseif Config.MansionEnabled then
+                if game.PlaceId == LOBBY_PLACE_ID then
+                    if teleportToMansionPortalNow() then
+                        task.wait(0.9)
+                        executePortalQueueMode("Infinity Mansion", Config.MansionQueueMode, "infinity_mansion")
+                        task.wait(3.5)
+                    end
+                end
+            elseif Config.AutoInventoryPortal then
+                if game.PlaceId == LOBBY_PLACE_ID then
+                    openAndStartInventoryPortal()
                     task.wait(4.0)
                 end
-            else
-                handleSummerWaveCards()
             end
         end
         task.wait(1.5)
@@ -1211,15 +1450,18 @@ local function checkReplayScreen()
                         and ("JSON: " .. Config.SelectedMacroName)
                         or ("Smart Path (" .. tostring(Config.PathPercent) .. "% • Cliff: " .. (Config.SmartCliffSearch and "ON" or "OFF") .. ")")
                     local stageInfo = Config.SummerEnabled
-                        and ("Summer Event — Summer Hunt (" .. Config.SummerJoinMode .. ")")
-                        or (Config.WorldName .. " (Act " .. Config.ActNumber .. " • " .. Config.Difficulty .. ")")
+                        and ("Summer Event (" .. Config.SummerQueueMode .. ")")
+                        or (Config.MistyEnabled and ("Misty Village (" .. Config.MistyQueueMode .. ")")
+                        or (Config.MansionEnabled and ("Infinity Mansion (" .. Config.MansionQueueMode .. ")")
+                        or (Config.AutoInventoryPortal and ("Inventory Portal (" .. Config.InventoryPortalType .. ")")
+                        or (Config.WorldName .. " (Act " .. Config.ActNumber .. " • " .. Config.Difficulty .. ")"))))
 
                     task.spawn(sendDiscordWebhook,
                         "Anime Adventures — " .. outcome,
                         "Run #" .. tostring(TotalRunsCompleted) .. " has finished.",
                         embedColor,
                         {
-                            { name = "Stage / Mode", value = stageInfo, inline = true },
+                            { name = "Stage / Event", value = stageInfo, inline = true },
                             { name = "Wave Reached", value = tostring(waveReached), inline = true },
                             { name = "Clear Time", value = string.format("%dm %02ds", mins, secs), inline = true },
                             { name = "Placement Mode", value = activeModeInfo, inline = true },
@@ -1268,9 +1510,9 @@ end
 local Rayfield = loadstring(game:HttpGet("https://sirius.menu/rayfield"))()
 
 local Window = Rayfield:CreateWindow({
-    Name = "Anime Adventures | Unified Hub",
-    LoadingTitle = "Anime Adventures Suite",
-    LoadingSubtitle = "Auto-TP • Summer Event • Numeric Captcha • Smart Path + Cliff • Webhook",
+    Name = "Anime Adventures | Unified Hub (v1.7)",
+    LoadingTitle = "Anime Adventures Suite v1.7",
+    LoadingSubtitle = "3 Events + Portals • Smart Path + Cliff • Captcha • Webhook • Auto-Reload",
     ConfigurationSaving = {
         Enabled = true,
         FolderName = "AA_Unified_Hub",
@@ -1279,10 +1521,210 @@ local Window = Rayfield:CreateWindow({
     KeySystem = false
 })
 
--- TAB 1: LOBBY & AUTO-TP
+-- TAB 1: EVENTS (SUMMER EVENT, MISTY VILLAGE, INFINITY MANSION & PORTALS)
+local EventsTab = Window:CreateTab("Events (Summer / 3x)", 4483362458)
+
+EventStatusLabel = EventsTab:CreateLabel("Event Status: Idle")
+
+EventsTab:CreateSection("1. Summer Event (Summer Hunt — Play Here / Find Match)")
+
+EventsTab:CreateToggle({
+    Name = "Auto-Join & Farm Summer Event",
+    CurrentValue = Config.SummerEnabled,
+    Flag = "SummerEnabled",
+    Callback = function(Value)
+        Config.SummerEnabled = Value
+        if Value then
+            Config.MistyEnabled = false
+            Config.MansionEnabled = false
+            Config.AutoInventoryPortal = false
+            Config.LobbyEnabled = false
+            updateEventStatus("Summer Event Active (" .. Config.SummerQueueMode .. ")")
+        end
+    end
+})
+
+EventsTab:CreateDropdown({
+    Name = "Summer Event Portal Choice",
+    Options = {"Find Match", "Play Here", "Find Match -> Play Here"},
+    CurrentOption = {Config.SummerQueueMode},
+    MultipleOptions = false,
+    Flag = "SummerQueueMode",
+    Callback = function(Options)
+        Config.SummerQueueMode = Options[1]
+    end
+})
+
+EventsTab:CreateButton({
+    Name = "TP to Summer Event Portal Now",
+    Callback = function()
+        if teleportToSummerPortalNow() then
+            task.wait(0.8)
+            executePortalQueueMode("Summer Event", Config.SummerQueueMode, "summer_hunt")
+        end
+    end
+})
+
+EventsTab:CreateToggle({
+    Name = "Auto-Pick Summer Hunt Wave Cards & Weather",
+    CurrentValue = Config.AutoSummerCards,
+    Flag = "AutoSummerCards",
+    Callback = function(Value)
+        Config.AutoSummerCards = Value
+    end
+})
+
+EventsTab:CreateDropdown({
+    Name = "Summer Hunt Card Priority",
+    Options = {"Highest SummerPearls %", "Safest / Buffs Only", "Avoid Tsunami"},
+    CurrentOption = {Config.SummerCardStrategy},
+    MultipleOptions = false,
+    Flag = "SummerCardStrategy",
+    Callback = function(Options)
+        Config.SummerCardStrategy = Options[1]
+    end
+})
+
+EventsTab:CreateSection("2. Misty Village Event (Update 21.5)")
+
+EventsTab:CreateToggle({
+    Name = "Auto-Join & Farm Misty Village",
+    CurrentValue = Config.MistyEnabled,
+    Flag = "MistyEnabled",
+    Callback = function(Value)
+        Config.MistyEnabled = Value
+        if Value then
+            Config.SummerEnabled = false
+            Config.MansionEnabled = false
+            Config.AutoInventoryPortal = false
+            Config.LobbyEnabled = false
+            updateEventStatus("Misty Village Active (" .. Config.MistyQueueMode .. ")")
+        end
+    end
+})
+
+EventsTab:CreateDropdown({
+    Name = "Misty Village Portal Choice",
+    Options = {"Find Match", "Play Here", "Find Match -> Play Here"},
+    CurrentOption = {Config.MistyQueueMode},
+    MultipleOptions = false,
+    Flag = "MistyQueueMode",
+    Callback = function(Options)
+        Config.MistyQueueMode = Options[1]
+    end
+})
+
+EventsTab:CreateDropdown({
+    Name = "Misty Village Day / Night Priority",
+    Options = {"Prioritize Night", "Night Only", "Day Only", "Any"},
+    CurrentOption = {Config.MistyTimePriority},
+    MultipleOptions = false,
+    Flag = "MistyTimePriority",
+    Callback = function(Options)
+        Config.MistyTimePriority = Options[1]
+    end
+})
+
+EventsTab:CreateButton({
+    Name = "TP to Misty Village Portal Now",
+    Callback = function()
+        if teleportToMistyPortalNow() then
+            task.wait(0.8)
+            executePortalQueueMode("Misty Village", Config.MistyQueueMode, "misty_village")
+        end
+    end
+})
+
+EventsTab:CreateSection("3. Infinity Mansion (Rooms 1–100)")
+
+EventsTab:CreateToggle({
+    Name = "Auto-Join & Farm Infinity Mansion",
+    CurrentValue = Config.MansionEnabled,
+    Flag = "MansionEnabled",
+    Callback = function(Value)
+        Config.MansionEnabled = Value
+        if Value then
+            Config.SummerEnabled = false
+            Config.MistyEnabled = false
+            Config.AutoInventoryPortal = false
+            Config.LobbyEnabled = false
+            updateEventStatus("Infinity Mansion Active (" .. Config.MansionQueueMode .. ")")
+        end
+    end
+})
+
+EventsTab:CreateDropdown({
+    Name = "Infinity Mansion Portal Choice",
+    Options = {"Find Match", "Play Here", "Find Match -> Play Here"},
+    CurrentOption = {Config.MansionQueueMode},
+    MultipleOptions = false,
+    Flag = "MansionQueueMode",
+    Callback = function(Options)
+        Config.MansionQueueMode = Options[1]
+    end
+})
+
+EventsTab:CreateButton({
+    Name = "TP to Infinity Mansion Now",
+    Callback = function()
+        if teleportToMansionPortalNow() then
+            task.wait(0.8)
+            executePortalQueueMode("Infinity Mansion", Config.MansionQueueMode, "infinity_mansion")
+        end
+    end
+})
+
+EventsTab:CreateSection("4. Inventory Event Portals (Explosion Mage / Sky Island)")
+
+EventsTab:CreateToggle({
+    Name = "Auto-Open & Start Inventory Portals",
+    CurrentValue = Config.AutoInventoryPortal,
+    Flag = "AutoInventoryPortal",
+    Callback = function(Value)
+        Config.AutoInventoryPortal = Value
+        if Value then
+            Config.SummerEnabled = false
+            Config.MistyEnabled = false
+            Config.MansionEnabled = false
+            Config.LobbyEnabled = false
+            updateEventStatus("Inventory Portal Active (" .. Config.InventoryPortalType .. ")")
+        end
+    end
+})
+
+EventsTab:CreateDropdown({
+    Name = "Inventory Portal Type",
+    Options = {"Explosion Mage Portal", "Sky Island Portal", "Any Event Portal"},
+    CurrentOption = {Config.InventoryPortalType},
+    MultipleOptions = false,
+    Flag = "InventoryPortalType",
+    Callback = function(Options)
+        Config.InventoryPortalType = Options[1]
+    end
+})
+
+EventsTab:CreateDropdown({
+    Name = "Inventory Portal Start Mode",
+    Options = {"Start Solo", "Wait for Players"},
+    CurrentOption = {Config.InventoryPortalStartMode},
+    MultipleOptions = false,
+    Flag = "InventoryPortalStartMode",
+    Callback = function(Options)
+        Config.InventoryPortalStartMode = Options[1]
+    end
+})
+
+EventsTab:CreateButton({
+    Name = "Open Inventory Portal Now",
+    Callback = function()
+        openAndStartInventoryPortal()
+    end
+})
+
+-- TAB 2: LOBBY & AUTO-TP
 local LobbyTab = Window:CreateTab("Lobby & Auto-TP", 4483362458)
 
-LobbyTab:CreateSection("Matchmaking Controls")
+LobbyTab:CreateSection("Standard Matchmaking Controls")
 
 LobbyTab:CreateToggle({
     Name = "Enable Lobby Auto-TP & Queue",
@@ -1348,80 +1790,6 @@ LobbyTab:CreateDropdown({
     end
 })
 
--- TAB 2: SUMMER EVENT (UPDATE 21: SUMMER HUNT)
-local SummerTab = Window:CreateTab("Summer Event", 4483362458)
-
-SummerTab:CreateSection("Summer Hunt Portal & Queue")
-
-SummerStatusLabel = SummerTab:CreateLabel("Summer Status: Idle")
-
-SummerTab:CreateToggle({
-    Name = "Auto-Farm Summer Event (TP & Queue Loop)",
-    CurrentValue = Config.SummerEnabled,
-    Flag = "SummerEnabled",
-    Callback = function(Value)
-        Config.SummerEnabled = Value
-        if Value then
-            Config.LobbyEnabled = false
-            updateSummerStatus("Active — Searching for Summer Portal...")
-        else
-            updateSummerStatus("Idle")
-        end
-    end
-})
-
-SummerTab:CreateDropdown({
-    Name = "Summer Portal Queue Mode",
-    Options = {"Find Match", "Play Here"},
-    CurrentOption = {Config.SummerJoinMode},
-    MultipleOptions = false,
-    Flag = "SummerJoinMode",
-    Callback = function(Options)
-        Config.SummerJoinMode = Options[1]
-    end
-})
-
-SummerTab:CreateButton({
-    Name = "Teleport to Summer Event Portal Now",
-    Callback = function()
-        if teleportToSummerPortalOnce() then
-            Rayfield:Notify({
-                Title = "Summer Event",
-                Content = "Teleported to the Summer Hunt portal!",
-                Duration = 3
-            })
-        else
-            Rayfield:Notify({
-                Title = "Portal Not Found",
-                Content = "Make sure you are in the Lobby (PlaceId 8304191830).",
-                Duration = 4
-            })
-        end
-    end
-})
-
-SummerTab:CreateSection("Summer Hunt Mid-Run Card & Weather Automation")
-
-SummerTab:CreateToggle({
-    Name = "Auto-Pick Summer Hunt Wave Cards & Weather",
-    CurrentValue = Config.AutoSummerCards,
-    Flag = "AutoSummerCards",
-    Callback = function(Value)
-        Config.AutoSummerCards = Value
-    end
-})
-
-SummerTab:CreateDropdown({
-    Name = "Card & Weather Priority",
-    Options = {"Highest SummerPearls %", "Safest / Buffs Only", "Avoid Tsunami"},
-    CurrentOption = {Config.SummerCardStrategy},
-    MultipleOptions = false,
-    Flag = "SummerCardStrategy",
-    Callback = function(Options)
-        Config.SummerCardStrategy = Options[1]
-    end
-})
-
 -- TAB 3: MACRO & FARMING
 local MacroTab = Window:CreateTab("Macro & Farming", 4483362458)
 
@@ -1479,7 +1847,7 @@ MacroStatusLabel = MacroTab:CreateLabel("Macro Status: Ready")
 MacroTab:CreateInput({
     Name = "Macro File Name",
     CurrentValue = Config.SelectedMacroName,
-    PlaceholderText = "e.g. namek_act1_inf",
+    PlaceholderText = "e.g. summer_hunt_macro",
     RemoveTextAfterFocusLost = false,
     Flag = "SelectedMacroName",
     Callback = function(Text)
@@ -1643,7 +2011,7 @@ SecurityTab:CreateSlider({
     end
 })
 
-SecurityTab:CreateSection("Session Protection")
+SecurityTab:CreateSection("Session & Hub Controls")
 
 SecurityTab:CreateToggle({
     Name = "Anti-AFK Kick Prevention",
@@ -1651,6 +2019,27 @@ SecurityTab:CreateToggle({
     Flag = "AntiAFK",
     Callback = function(Value)
         Config.AntiAFK = Value
+    end
+})
+
+SecurityTab:CreateToggle({
+    Name = "Auto-Reload Hub After Teleport (Lobby <-> Stage)",
+    CurrentValue = Config.AutoExecuteOnTeleport,
+    Flag = "AutoExecuteOnTeleport",
+    Callback = function(Value)
+        Config.AutoExecuteOnTeleport = Value
+        if Value then
+            registerTeleportAutoReload()
+        end
+    end
+})
+
+SecurityTab:CreateButton({
+    Name = "Reload Latest Version from GitHub",
+    Callback = function()
+        getgenv().AA_Unified_Loaded = false
+        Rayfield:Destroy()
+        loadstring(game:HttpGet(GITHUB_RAW_URL .. "?v=" .. tostring(os.time())))()
     end
 })
 
@@ -1715,12 +2104,18 @@ WebhookTab:CreateToggle({
 WebhookTab:CreateButton({
     Name = "Send Test Webhook Message",
     Callback = function()
+        local activeStage = Config.SummerEnabled and "Summer Event (Summer Hunt)"
+            or (Config.MistyEnabled and "Misty Village"
+            or (Config.MansionEnabled and "Infinity Mansion"
+            or (Config.AutoInventoryPortal and ("Inventory Portal (" .. Config.InventoryPortalType .. ")")
+            or (Config.WorldName .. " (Act " .. Config.ActNumber .. ")"))))
+
         local sent = sendDiscordWebhook(
             "Anime Adventures — Test Alert",
             "Your Discord Webhook is connected and working properly.",
             5793266,
             {
-                { name = "Selected Stage", value = Config.SummerEnabled and "Summer Event (Summer Hunt)" or (Config.WorldName .. " (Act " .. Config.ActNumber .. ")"), inline = true },
+                { name = "Selected Event / Stage", value = activeStage, inline = true },
                 { name = "Path Placement", value = tostring(Config.PathPercent) .. "% (Cliff Search: " .. (Config.SmartCliffSearch and "ON" or "OFF") .. ")", inline = true }
             }
         )
@@ -1743,10 +2138,11 @@ WebhookTab:CreateButton({
 -- ============================================================================
 -- 8. START BACKGROUND WORKERS & LOAD SAVED CONFIG
 -- ============================================================================
+registerTeleportAutoReload()
 task.spawn(initCaptchaWatcher)
 task.spawn(initMacroRecorderHook)
 task.spawn(runLobbyLoop)
-task.spawn(runSummerEventLoop)
+task.spawn(runEventsLoop)
 task.spawn(runMatchLoop)
 
 Rayfield:LoadConfiguration()
