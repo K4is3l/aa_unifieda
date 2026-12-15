@@ -1,11 +1,12 @@
 -- ============================================================================
--- ANIME ADVENTURES: UNIFIED RAYFIELD HUB (v3.6)
--- Fixes in v3.6:
---   • Per-Slot Unit Limit List (Slot 1 – Slot 6): Set exact max units per slot
---     (e.g. Slot 1 = 3, Slot 2 = 1, etc., or 0 to skip a slot)
---   • Anti-Spam & In-Game Cap Lock: Stops placing immediately once all slots
---     reach their limits or when the game reports max units placed
---   • Single-Pocket Tight Clustering at Chosen Path % + Scriptable Camera Click
+-- ANIME ADVENTURES: UNIFIED RAYFIELD HUB (v4.1 — HARD PLACEMENT LOCK)
+-- Changes in v4.1:
+--   • Hard Placement Lock: Once all units are placed on the field, stops all
+--     placement attempts, camera shifts, and hotbar presses until next match
+--   • Empty-Slot & Global-Cap Lock: Immediately locks empty hotbar slots (0
+--     units equipped) or slots blocked by the game's max unit cap
+--   • Automatic Match-Transition Reset: Resets placement tracking whenever
+--     you enter a new defense stage (even if you replay manually)
 -- ============================================================================
 
 local env = (getgenv and getgenv()) or _G
@@ -37,6 +38,7 @@ local ActiveConnections = {}
 local RayfieldInstance = nil
 local RayfieldScreenGui = nil
 local PathMarkerPart = nil
+local LastMarkerPosition = nil
 
 local function isInstanceAlive()
     return ScriptAlive and (env.AA_UnifiedHub_InstanceId == InstanceId)
@@ -63,11 +65,36 @@ local function destroyPathMarker()
 end
 
 -- ============================================================================
--- STATE & CONFIGURATION
+-- STATE & CONFIGURATION (ALL CORE AFK FEATURES ENABLED AUTOMATICALLY)
 -- ============================================================================
 local Config = {
-    -- Lobby & Matchmaking
-    LobbyEnabled = false,
+    -- Master Pause (Always false on startup so AFK runs immediately)
+    Paused = false,
+
+    -- Individual In-Game & Replay Toggles (All ON by default, toggleable anytime)
+    AutoPlace = true,
+    AutoUpgrade = true,
+    AutoReplay = true,
+    AutoSummerCards = true,
+    AutoCaptcha = true,
+    AutoExecuteOnTeleport = true,
+
+    -- Active AFK Lobby / Event Mode
+    ActiveFarmMode = "Summer Event",   -- "Summer Event", "Misty Village", "Infinity Mansion", "Standard Lobby", "Inventory Portal", "Stage Only (No Lobby TP)"
+    QueueMode = "Find Match",          -- "Find Match", "Play Here", "Find Match -> Play Here"
+    QueueFallbackDelay = 8,
+
+    -- Summer Hunt Card Priority
+    SummerCardStrategy = "Highest SummerPearls %",
+
+    -- Misty Village Priority
+    MistyTimePriority = "Prioritize Night",
+
+    -- Inventory Portal Settings
+    InventoryPortalType = "Explosion Mage Portal",
+    InventoryPortalStartMode = "Start Solo",
+
+    -- Standard Lobby Settings
     TargetZone = "Story",
     WorldName = "namek",
     ActNumber = "1",
@@ -76,50 +103,21 @@ local Config = {
     MinTeamPlayers = 1,
     MaxTeamPlayers = 4,
 
-    -- Event 1: Summer Event (Summer Hunt)
-    SummerEnabled = false,
-    SummerQueueMode = "Find Match",     -- "Find Match", "Play Here", "Find Match -> Play Here"
-    AutoSummerCards = true,
-    SummerCardStrategy = "Highest SummerPearls %",
-
-    -- Event 2: Misty Village
-    MistyEnabled = false,
-    MistyQueueMode = "Find Match",
-    MistyTimePriority = "Prioritize Night",
-
-    -- Event 3: Infinity Mansion
-    MansionEnabled = false,
-    MansionQueueMode = "Find Match",
-
-    -- Inventory Portal Opener
-    AutoInventoryPortal = false,
-    InventoryPortalType = "Explosion Mage Portal",
-    InventoryPortalStartMode = "Start Solo",
-
-    -- Shared Event Queue Settings
-    QueueFallbackDelay = 8,
-
-    -- In-Game Macro & Smart Path Auto-Place
-    MacroEnabled = false,
-    MacroMode = "Smart Path %",
+    -- In-Game Smart Path & Macro Settings
+    PlacementMode = "Smart Path %",   -- "Smart Path %", "Auto (JSON -> Path)", "Recorded JSON"
     SelectedMacroName = "default_macro",
     PathPercent = 20,
+    PathFallbackStep = 5,
     PathSideOffset = 4.5,
     ShowPathMarker = true,
-    SmartCliffSearch = true,
-    CliffSearchRadius = 18,
+    MarkerSize = 10,
+    CliffSearchRadius = 22,
     SlotMaxUnits = { 3, 1, 3, 3, 1, 1 },
-    AutoPlace = true,
-    AutoUpgrade = true,
-    AutoReplay = true,
     MaxUpgradeWave = 15,
     MacroLoopDelay = 1.0,
 
-    -- Security, Captcha & Teleport Persistence
-    AutoCaptcha = true,
+    -- Captcha Delay
     CaptchaDelay = 0.5,
-    AntiAFK = true,
-    AutoExecuteOnTeleport = true,
 
     -- Discord Webhook
     WebhookEnabled = false,
@@ -135,14 +133,7 @@ local function killAndUnloadScript()
     if not ScriptAlive then return end
     ScriptAlive = false
     isRecording = false
-
-    Config.LobbyEnabled = false
-    Config.SummerEnabled = false
-    Config.MistyEnabled = false
-    Config.MansionEnabled = false
-    Config.AutoInventoryPortal = false
-    Config.MacroEnabled = false
-    Config.AutoCaptcha = false
+    Config.Paused = true
 
     destroyPathMarker()
 
@@ -202,7 +193,7 @@ local function forceHardClientCrash()
 end
 
 -- ============================================================================
--- 0. TELEPORT PERSISTENCE
+-- 0. AUTOMATIC TELEPORT PERSISTENCE (RE-EXECUTES ON LOBBY <-> STAGE TELEPORT)
 -- ============================================================================
 local teleportReloadQueued = false
 
@@ -231,10 +222,10 @@ trackConnection(LocalPlayer.OnTeleport:Connect(function()
 end))
 
 -- ============================================================================
--- 1. ANTI-AFK PROTECTION
+-- 1. AUTOMATIC ANTI-AFK PROTECTION
 -- ============================================================================
 trackConnection(LocalPlayer.Idled:Connect(function()
-    if isInstanceAlive() and Config.AntiAFK then
+    if isInstanceAlive() then
         VirtualUser:CaptureController()
         VirtualUser:ClickButton2(Vector2.new())
     end
@@ -391,19 +382,9 @@ local function typeDigits(box, code)
 end
 
 -- ============================================================================
--- 4. NUMERIC AUTO-CAPTCHA SOLVER (TARGETING NotificationWindows.Popups.CaptchaWindow)
+-- 4. AUTOMATIC NUMERIC CAPTCHA SOLVER (NotificationWindows.Popups.CaptchaWindow)
 -- ============================================================================
 local solvingCaptcha = false
-local CaptchaStatusLabel = nil
-
-local function updateCaptchaStatus(text)
-    if not isInstanceAlive() then return end
-    if CaptchaStatusLabel then
-        pcall(function()
-            CaptchaStatusLabel:Set("Captcha Status: " .. text)
-        end)
-    end
-end
 
 local function getNotificationPopupsFolder()
     local nw = PlayerGui:FindFirstChild("NotificationWindows")
@@ -436,7 +417,6 @@ end
 local function solveNumericCaptcha(modal)
     if not isInstanceAlive() or not Config.AutoCaptcha or solvingCaptcha or not modal then return false end
     solvingCaptcha = true
-    updateCaptchaStatus("Detected — Solving...")
 
     task.wait(Config.CaptchaDelay)
     if not isInstanceAlive() then solvingCaptcha = false return false end
@@ -491,12 +471,11 @@ local function solveNumericCaptcha(modal)
             clickGuiButton(submitBtn)
         end
         solved = true
-        updateCaptchaStatus("Solved (" .. fullCode .. ")")
 
         if Config.NotifyCaptcha then
             task.spawn(sendDiscordWebhook,
                 "Matchmaking Captcha Solved",
-                "Solved captcha code before entering matchmaking.",
+                "Solved captcha code automatically before entering matchmaking.",
                 3066993,
                 {
                     { name = "Detected Code", value = "`" .. fullCode .. "`", inline = true },
@@ -505,7 +484,6 @@ local function solveNumericCaptcha(modal)
             )
         end
     else
-        updateCaptchaStatus("Failed to parse CaptchaWindow")
         if Config.NotifyCaptcha then
             local mention = (Config.PingUserID ~= "") and ("<@" .. Config.PingUserID:gsub("%D", "") .. ">") or nil
             task.spawn(sendDiscordWebhook,
@@ -524,6 +502,7 @@ local function solveNumericCaptcha(modal)
 end
 
 local function waitForAndSolveCaptcha(maxWaitSeconds)
+    if not Config.AutoCaptcha then return false end
     local deadline = os.clock() + (maxWaitSeconds or 2.8)
     while isInstanceAlive() and os.clock() < deadline do
         local modal = findVisibleCaptchaModal()
@@ -538,7 +517,7 @@ end
 local function initCaptchaWatcher()
     task.spawn(function()
         while isInstanceAlive() do
-            if Config.AutoCaptcha and not solvingCaptcha then
+            if not Config.Paused and Config.AutoCaptcha and not solvingCaptcha then
                 local modal = findVisibleCaptchaModal()
                 if modal then
                     solveNumericCaptcha(modal)
@@ -550,16 +529,24 @@ local function initCaptchaWatcher()
 end
 
 -- ============================================================================
--- 5. TELEPORT HELPERS & LOBBY MATCHMAKING
+-- 5. AUTOMATIC LOBBY & EVENT QUEUE ENGINE
 -- ============================================================================
+local LobbyStatusLabel = nil
+local summerStepRunning = false
+
+local function updateLobbyStatus(text)
+    if not isInstanceAlive() then return end
+    if LobbyStatusLabel then
+        pcall(function()
+            LobbyStatusLabel:Set("Lobby / Event Status: " .. text)
+        end)
+    end
+end
+
 local function getEndpoints()
     local endpoints = ReplicatedStorage:FindFirstChild("endpoints")
     if not endpoints then return nil end
     return endpoints:FindFirstChild("client_to_server")
-end
-
-local function isAnyEventActive()
-    return Config.SummerEnabled or Config.MistyEnabled or Config.MansionEnabled or Config.AutoInventoryPortal
 end
 
 local function teleportToCFrameSustained(targetCFrame, touchRoot)
@@ -624,94 +611,6 @@ local function teleportToPart(targetPart)
     return teleportToCFrameSustained(CFrame.new(targetPos + Vector3.new(0, 3.2, 0)), targetPart)
 end
 
-local function findTargetPod(zoneKeyword)
-    if not isInLobby() then return nil end
-    local lobbyFolder = workspace:FindFirstChild("_LOBBIES") or workspace:FindFirstChild("Lobbies") or workspace
-    local bestPod = nil
-
-    for _, obj in ipairs(lobbyFolder:GetDescendants()) do
-        if obj:IsA("BasePart") and obj.Name:lower():find(zoneKeyword:lower()) then
-            local playersFolder = obj:FindFirstChild("Players") or obj:FindFirstChild("Owner")
-            local count = playersFolder and #playersFolder:GetChildren() or 0
-
-            if Config.AutoFindTeam then
-                if count >= Config.MinTeamPlayers and count < Config.MaxTeamPlayers then
-                    return obj
-                elseif count == 0 and not bestPod then
-                    bestPod = obj
-                end
-            else
-                if count == 0 then
-                    return obj
-                end
-            end
-        end
-    end
-
-    return bestPod
-end
-
-local function selectStageAndStart()
-    if not isInLobby() then return end
-    local c2s = getEndpoints()
-    if not c2s then return end
-
-    local selectRemote = c2s:FindFirstChild("request_select_level") or c2s:FindFirstChild("select_level")
-    local startRemote = c2s:FindFirstChild("request_start_game") or c2s:FindFirstChild("start_game")
-
-    if selectRemote and selectRemote:IsA("RemoteFunction") then
-        pcall(function()
-            selectRemote:InvokeServer(
-                Config.WorldName,
-                Config.ActNumber,
-                Config.Difficulty,
-                not Config.AutoFindTeam
-            )
-        end)
-    end
-
-    task.wait(1)
-    if not isInstanceAlive() or not isInLobby() then return end
-
-    if startRemote and startRemote:IsA("RemoteFunction") then
-        pcall(function()
-            startRemote:InvokeServer()
-        end)
-    end
-end
-
-local function runLobbyLoop()
-    while isInstanceAlive() do
-        if Config.LobbyEnabled and isInLobby() and not isAnyEventActive() and not solvingCaptcha then
-            local pod = findTargetPod(Config.TargetZone)
-            if pod then
-                teleportToPart(pod)
-                task.wait(0.8)
-                if isInstanceAlive() and isInLobby() then
-                    selectStageAndStart()
-                end
-                task.wait(5)
-            end
-        end
-        task.wait(2)
-    end
-end
-
--- ============================================================================
--- 5B. EVENTS ENGINE: SUSTAINED AUTO-TP TO enel_ship._summereventp + FARM LOOP
--- ============================================================================
-local EventStatusLabel = nil
-local summerStepRunning = false
-
-local function updateEventStatus(text)
-    if not isInstanceAlive() then return end
-    if EventStatusLabel then
-        pcall(function()
-            EventStatusLabel:Set("Event Status: " .. text)
-        end)
-    end
-end
-
 local function getVisibleMatchmakingButtons()
     local playHereBtn = nil
     local findMatchBtn = nil
@@ -759,6 +658,59 @@ local function clickPortalPromptChoice(choiceText)
     return false
 end
 
+local function triggerFindMatchWithCaptcha(eventLabel)
+    if not clickPortalPromptChoice("find match") then
+        return false
+    end
+
+    updateLobbyStatus(eventLabel .. " — Clicked 'Find Match', checking Captcha...")
+    local solvedCaptcha = waitForAndSolveCaptcha(2.8)
+    if not isInstanceAlive() then return false end
+
+    if solvedCaptcha then
+        task.wait(0.5)
+        if isPortalPromptVisible() then
+            clickPortalPromptChoice("find match")
+            updateLobbyStatus(eventLabel .. " — Captcha solved, re-clicked 'Find Match'")
+        else
+            updateLobbyStatus(eventLabel .. " — Captcha solved, queuing...")
+        end
+    else
+        updateLobbyStatus(eventLabel .. " — Searching for match...")
+    end
+
+    return true
+end
+
+local function executePortalQueueMode(eventLabel, queueMode)
+    if not isInstanceAlive() or not isInLobby() then return false end
+
+    if queueMode == "Play Here" then
+        if clickPortalPromptChoice("play here") then
+            updateLobbyStatus(eventLabel .. " — Clicked 'Play Here'")
+            return true
+        end
+    elseif queueMode == "Find Match" then
+        if triggerFindMatchWithCaptcha(eventLabel) then
+            return true
+        end
+    elseif queueMode == "Find Match -> Play Here" then
+        if triggerFindMatchWithCaptcha(eventLabel) then
+            updateLobbyStatus(eventLabel .. " — Waiting " .. Config.QueueFallbackDelay .. "s before 'Play Here'")
+            task.wait(Config.QueueFallbackDelay)
+            if isInstanceAlive() and isInLobby() and isPortalPromptVisible() and clickPortalPromptChoice("play here") then
+                updateLobbyStatus(eventLabel .. " — Switched to 'Play Here'")
+            end
+            return true
+        elseif clickPortalPromptChoice("play here") then
+            updateLobbyStatus(eventLabel .. " — Clicked 'Play Here'")
+            return true
+        end
+    end
+
+    return false
+end
+
 local function getSummerPodInstance()
     if not isInLobby() then return nil end
     local enelShip = workspace:FindFirstChild("enel_ship")
@@ -781,110 +733,28 @@ local function isCharacterAtSummerPod(maxDist)
 end
 
 local function teleportToSummerPortalNow()
-    if not isInLobby() then
-        updateEventStatus("In Defense Stage — Lobby TP paused")
-        return false
-    end
+    if not isInLobby() then return false end
 
     local summerPod = getSummerPodInstance()
     if summerPod then
         local ok = teleportToPart(summerPod)
         if ok then
-            updateEventStatus("Summer Event — TP'd to enel_ship._summereventp")
+            updateLobbyStatus("Summer Event — TP'd to enel_ship._summereventp")
             return true
         end
     end
 
     local ok = teleportToCFrameSustained(CFrame.new(SUMMER_POD_FALLBACK_POS + Vector3.new(0, 3.2, 0)), nil)
     if ok then
-        updateEventStatus("Summer Event — TP'd to enel_ship coords")
+        updateLobbyStatus("Summer Event — TP'd to enel_ship coords")
         return true
     end
 
     return false
 end
 
-local function teleportToMistyPortalNow()
-    if not isInLobby() then return false end
-    for _, obj in ipairs(workspace:GetDescendants()) do
-        if obj:IsA("BasePart") and (obj.Name:lower():find("misty") or obj.Name:lower():find("mist_village")) then
-            teleportToPart(obj)
-            updateEventStatus("Misty Village — TP'd to " .. obj.Name)
-            return true
-        end
-    end
-    updateEventStatus("Misty Village — Portal not found in Lobby")
-    return false
-end
-
-local function teleportToMansionPortalNow()
-    if not isInLobby() then return false end
-    for _, obj in ipairs(workspace:GetDescendants()) do
-        if obj:IsA("BasePart") and obj.Name:lower():find("mansion") then
-            teleportToPart(obj)
-            updateEventStatus("Infinity Mansion — TP'd to " .. obj.Name)
-            return true
-        end
-    end
-    updateEventStatus("Infinity Mansion — Portal not found in Lobby")
-    return false
-end
-
-local function triggerFindMatchWithCaptcha(eventLabel)
-    if not clickPortalPromptChoice("find match") then
-        return false
-    end
-
-    updateEventStatus(eventLabel .. " — Clicked 'Find Match', checking CaptchaWindow...")
-    local solvedCaptcha = waitForAndSolveCaptcha(2.8)
-    if not isInstanceAlive() then return false end
-
-    if solvedCaptcha then
-        task.wait(0.5)
-        if isPortalPromptVisible() then
-            clickPortalPromptChoice("find match")
-            updateEventStatus(eventLabel .. " — Captcha solved, re-clicked 'Find Match'")
-        else
-            updateEventStatus(eventLabel .. " — Captcha solved, queuing...")
-        end
-    else
-        updateEventStatus(eventLabel .. " — Searching for match...")
-    end
-
-    return true
-end
-
-local function executePortalQueueMode(eventLabel, queueMode, levelIdentifier)
-    if not isInstanceAlive() or not isInLobby() then return false end
-
-    if queueMode == "Play Here" then
-        if clickPortalPromptChoice("play here") then
-            updateEventStatus(eventLabel .. " — Clicked 'Play Here'")
-            return true
-        end
-    elseif queueMode == "Find Match" then
-        if triggerFindMatchWithCaptcha(eventLabel) then
-            return true
-        end
-    elseif queueMode == "Find Match -> Play Here" then
-        if triggerFindMatchWithCaptcha(eventLabel) then
-            updateEventStatus(eventLabel .. " — Waiting " .. Config.QueueFallbackDelay .. "s before 'Play Here'")
-            task.wait(Config.QueueFallbackDelay)
-            if isInstanceAlive() and isInLobby() and isPortalPromptVisible() and clickPortalPromptChoice("play here") then
-                updateEventStatus(eventLabel .. " — Switched to 'Play Here'")
-            end
-            return true
-        elseif clickPortalPromptChoice("play here") then
-            updateEventStatus(eventLabel .. " — Clicked 'Play Here'")
-            return true
-        end
-    end
-
-    return false
-end
-
 local function executeSummerEventStep(forceImmediateTeleport)
-    if not isInstanceAlive() or solvingCaptcha or not Config.SummerEnabled then return end
+    if not isInstanceAlive() or solvingCaptcha or Config.Paused or Config.ActiveFarmMode ~= "Summer Event" then return end
     if not isInLobby() then return end
     if summerStepRunning and not forceImmediateTeleport then return end
 
@@ -895,22 +765,35 @@ local function executeSummerEventStep(forceImmediateTeleport)
             task.wait(0.5)
         end
 
-        if not isInstanceAlive() or not Config.SummerEnabled or not isInLobby() then return end
+        if not isInstanceAlive() or Config.Paused or Config.ActiveFarmMode ~= "Summer Event" or not isInLobby() then return end
 
         if isPortalPromptVisible() then
-            executePortalQueueMode("Summer Event", Config.SummerQueueMode, "summer_hunt")
+            executePortalQueueMode("Summer Event", Config.QueueMode)
         else
             teleportToSummerPortalNow()
             task.wait(0.5)
             if isInLobby() and isPortalPromptVisible() then
-                executePortalQueueMode("Summer Event", Config.SummerQueueMode, "summer_hunt")
+                executePortalQueueMode("Summer Event", Config.QueueMode)
             end
         end
     end)
     if not ok then
-        updateEventStatus("Summer Event Error: " .. tostring(err))
+        updateLobbyStatus("Summer Event Error: " .. tostring(err))
     end
     summerStepRunning = false
+end
+
+local function teleportToKeywordPortal(keyword, label)
+    if not isInLobby() then return false end
+    for _, obj in ipairs(workspace:GetDescendants()) do
+        if obj:IsA("BasePart") and obj.Name:lower():find(keyword:lower()) then
+            teleportToPart(obj)
+            updateLobbyStatus(label .. " — TP'd to " .. obj.Name)
+            return true
+        end
+    end
+    updateLobbyStatus(label .. " — Portal not found in Lobby")
+    return false
 end
 
 local function openAndStartInventoryPortal()
@@ -967,7 +850,7 @@ local function openAndStartInventoryPortal()
 
     if foundItemBtn then
         clickGuiButton(foundItemBtn)
-        updateEventStatus("Inventory Portal — Selected " .. Config.InventoryPortalType)
+        updateLobbyStatus("Inventory Portal — Selected " .. Config.InventoryPortalType)
         task.wait(0.6)
 
         for _, obj in ipairs(PlayerGui:GetDescendants()) do
@@ -975,7 +858,7 @@ local function openAndStartInventoryPortal()
                 local t = obj.Text:lower()
                 if t == "use" or t == "open" or t:find("use portal") then
                     clickGuiButton(obj)
-                    updateEventStatus("Inventory Portal — Opened Portal")
+                    updateLobbyStatus("Inventory Portal — Opened Portal")
                     task.wait(1.0)
                     break
                 end
@@ -988,7 +871,7 @@ local function openAndStartInventoryPortal()
                     local t = obj.Text:lower()
                     if t == "start" or t:find("start match") then
                         clickGuiButton(obj)
-                        updateEventStatus("Inventory Portal — Started Solo")
+                        updateLobbyStatus("Inventory Portal — Started Solo")
                         return true
                     end
                 end
@@ -997,12 +880,68 @@ local function openAndStartInventoryPortal()
         return true
     end
 
-    updateEventStatus("Inventory Portal — None found in Items")
+    updateLobbyStatus("Inventory Portal — None found in Items")
     return false
 end
 
+local function findTargetPod(zoneKeyword)
+    if not isInLobby() then return nil end
+    local lobbyFolder = workspace:FindFirstChild("_LOBBIES") or workspace:FindFirstChild("Lobbies") or workspace
+    local bestPod = nil
+
+    for _, obj in ipairs(lobbyFolder:GetDescendants()) do
+        if obj:IsA("BasePart") and obj.Name:lower():find(zoneKeyword:lower()) then
+            local playersFolder = obj:FindFirstChild("Players") or obj:FindFirstChild("Owner")
+            local count = playersFolder and #playersFolder:GetChildren() or 0
+
+            if Config.AutoFindTeam then
+                if count >= Config.MinTeamPlayers and count < Config.MaxTeamPlayers then
+                    return obj
+                elseif count == 0 and not bestPod then
+                    bestPod = obj
+                end
+            else
+                if count == 0 then
+                    return obj
+                end
+            end
+        end
+    end
+
+    return bestPod
+end
+
+local function selectStageAndStart()
+    if not isInLobby() then return end
+    local c2s = getEndpoints()
+    if not c2s then return end
+
+    local selectRemote = c2s:FindFirstChild("request_select_level") or c2s:FindFirstChild("select_level")
+    local startRemote = c2s:FindFirstChild("request_start_game") or c2s:FindFirstChild("start_game")
+
+    if selectRemote and selectRemote:IsA("RemoteFunction") then
+        pcall(function()
+            selectRemote:InvokeServer(
+                Config.WorldName,
+                Config.ActNumber,
+                Config.Difficulty,
+                not Config.AutoFindTeam
+            )
+        end)
+    end
+
+    task.wait(1)
+    if not isInstanceAlive() or not isInLobby() then return end
+
+    if startRemote and startRemote:IsA("RemoteFunction") then
+        pcall(function()
+            startRemote:InvokeServer()
+        end)
+    end
+end
+
 local function handleSummerWaveCards()
-    if not isInstanceAlive() or not Config.AutoSummerCards then return end
+    if not isInstanceAlive() or Config.Paused or not Config.AutoSummerCards then return end
 
     local cardButtons = {}
     for _, obj in ipairs(PlayerGui:GetDescendants()) do
@@ -1038,61 +977,75 @@ local function handleSummerWaveCards()
     if #cardButtons >= 2 then
         table.sort(cardButtons, function(a, b) return a.score > b.score end)
         clickGuiButton(cardButtons[1].btn)
-        updateEventStatus("Summer Hunt — Picked Wave Card (" .. Config.SummerCardStrategy .. ")")
         task.wait(1.5)
     end
 end
 
-local function runEventsLoop()
+local function runAutoLobbyLoop()
     while isInstanceAlive() do
-        if not solvingCaptcha then
+        if not Config.Paused and not solvingCaptcha then
             local inLobby = isInLobby()
+            local mode = Config.ActiveFarmMode
 
-            if Config.SummerEnabled then
-                if inLobby then
-                    executeSummerEventStep(false)
-                    task.wait(2.0)
-                else
+            if not inLobby then
+                updateLobbyStatus("In Defense Stage")
+                if Config.AutoSummerCards then
                     handleSummerWaveCards()
                 end
+            else
+                if mode == "Summer Event" then
+                    executeSummerEventStep(false)
+                    task.wait(2.0)
 
-            elseif Config.MistyEnabled then
-                if inLobby then
+                elseif mode == "Misty Village" then
                     if isPortalPromptVisible() then
-                        executePortalQueueMode("Misty Village", Config.MistyQueueMode, "misty_village")
+                        executePortalQueueMode("Misty Village", Config.QueueMode)
                         task.wait(2.5)
-                    elseif teleportToMistyPortalNow() then
+                    elseif teleportToKeywordPortal("misty", "Misty Village") then
                         task.wait(0.85)
-                        executePortalQueueMode("Misty Village", Config.MistyQueueMode, "misty_village")
+                        executePortalQueueMode("Misty Village", Config.QueueMode)
                         task.wait(2.5)
                     end
-                end
 
-            elseif Config.MansionEnabled then
-                if inLobby then
+                elseif mode == "Infinity Mansion" then
                     if isPortalPromptVisible() then
-                        executePortalQueueMode("Infinity Mansion", Config.MansionQueueMode, "infinity_mansion")
+                        executePortalQueueMode("Infinity Mansion", Config.QueueMode)
                         task.wait(2.5)
-                    elseif teleportToMansionPortalNow() then
+                    elseif teleportToKeywordPortal("mansion", "Infinity Mansion") then
                         task.wait(0.85)
-                        executePortalQueueMode("Infinity Mansion", Config.MansionQueueMode, "infinity_mansion")
+                        executePortalQueueMode("Infinity Mansion", Config.QueueMode)
                         task.wait(2.5)
                     end
-                end
 
-            elseif Config.AutoInventoryPortal then
-                if inLobby then
+                elseif mode == "Inventory Portal" then
                     openAndStartInventoryPortal()
                     task.wait(4.0)
+
+                elseif mode == "Standard Lobby" then
+                    local pod = findTargetPod(Config.TargetZone)
+                    if pod then
+                        updateLobbyStatus("Standard Lobby — Joining " .. Config.TargetZone)
+                        teleportToPart(pod)
+                        task.wait(0.8)
+                        if isInstanceAlive() and isInLobby() then
+                            selectStageAndStart()
+                        end
+                        task.wait(5.0)
+                    end
+
+                else
+                    updateLobbyStatus("Stage Only Mode — Waiting for you to enter a match")
                 end
             end
+        elseif Config.Paused then
+            updateLobbyStatus("PAUSED")
         end
         task.wait(1.0)
     end
 end
 
 -- ============================================================================
--- 6. MACRO RECORDER (RED/GREEN + MINUTES TIMER) & PER-SLOT SMART PATH
+-- 6. IN-GAME PLACEMENT, HARD LOCK, OBSTACLE SUBTRACTION, UPGRADES & REPLAY
 -- ============================================================================
 local recordStartTime = 0
 local lastRecordedDurationSec = 0
@@ -1101,10 +1054,18 @@ local PlaybackStepIndex = 1
 local PlaybackStartTime = 0
 local MatchStartTime = os.clock()
 local TotalRunsCompleted = 0
+local matchEndReported = false
+local wasInMatchLastTick = false
 
+local activePathPercent = Config.PathPercent
+local crowdedStepAttempts = 0
+local rejectedPocketCoords = {}
+
+local allUnitsPlacedLocked = false
 local smartPlacedCounts = {}
 local slotHillOverrides = {}
 local slotCappedInGame = {}
+local slotZeroPlaceAttempts = {}
 local slotConsecutiveFailsAfterPlace = {}
 local slotLastAttemptTime = {}
 
@@ -1116,15 +1077,65 @@ local liveEnemyTrail = {}
 local trackedEnemyModel = nil
 
 local RecordIndicatorLabel = nil
-local MacroStatusLabel = nil
-local PlayMacroToggleRef = nil
-local RecordMacroToggleRef = nil
+local InGameStatusLabel = nil
 
 local function resetSmartPlacementTracking()
+    allUnitsPlacedLocked = false
     smartPlacedCounts = {}
     slotCappedInGame = {}
+    slotZeroPlaceAttempts = {}
     slotConsecutiveFailsAfterPlace = {}
     slotLastAttemptTime = {}
+    rejectedPocketCoords = {}
+    activePathPercent = Config.PathPercent
+    crowdedStepAttempts = 0
+    matchEndReported = false
+end
+
+local function getConfiguredTotalUnits()
+    local total = 0
+    for i = 1, 6 do
+        total += math.max(0, math.floor(tonumber(Config.SlotMaxUnits[i]) or 0))
+    end
+    return total
+end
+
+local function stepDownPathPercentOnCrowded()
+    local step = math.max(1, Config.PathFallbackStep or 5)
+    crowdedStepAttempts += 1
+
+    if (crowdedStepAttempts * step) > 100 then
+        activePathPercent = Config.PathPercent
+        crowdedStepAttempts = 0
+        rejectedPocketCoords = {}
+        return activePathPercent
+    end
+
+    local nextPct = activePathPercent - step
+    if nextPct < 0 then
+        nextPct = 100
+    end
+    activePathPercent = nextPct
+    return activePathPercent
+end
+
+local function recordRejectedCoord(pos)
+    for _, entry in ipairs(rejectedPocketCoords) do
+        if (entry.pos - pos).Magnitude < 2.5 then
+            entry.fails += 1
+            return
+        end
+    end
+    table.insert(rejectedPocketCoords, { pos = pos, fails = 1 })
+end
+
+local function isCoordRejected(pos)
+    for _, entry in ipairs(rejectedPocketCoords) do
+        if entry.fails >= 1 and (entry.pos - pos).Magnitude < 2.5 then
+            return true
+        end
+    end
+    return false
 end
 
 local function formatMinutesAndSeconds(totalSeconds)
@@ -1146,11 +1157,11 @@ local function updateRecordIndicator()
     end)
 end
 
-local function updateMacroStatus(text)
+local function updateInGameStatus(text)
     if not isInstanceAlive() then return end
-    if MacroStatusLabel then
+    if InGameStatusLabel then
         pcall(function()
-            MacroStatusLabel:Set("Status: " .. text)
+            InGameStatusLabel:Set("In-Game Status: " .. text)
         end)
     end
 end
@@ -1188,7 +1199,7 @@ end
 
 local function saveMacroToJSON(macroName)
     if not writefile then
-        updateMacroStatus("Executor lacks writefile support")
+        updateInGameStatus("Executor lacks writefile support")
         return false
     end
     ensureMacroFolder()
@@ -1196,13 +1207,13 @@ local function saveMacroToJSON(macroName)
     if cleanName == "" then cleanName = "default_macro" end
 
     writefile(MACRO_FOLDER .. "/" .. cleanName .. ".json", HttpService:JSONEncode(RecordedActions))
-    updateMacroStatus("Saved '" .. cleanName .. "' (" .. #RecordedActions .. " steps)")
+    updateInGameStatus("Saved '" .. cleanName .. "' (" .. #RecordedActions .. " steps)")
     return true
 end
 
 local function loadMacroFromJSON(macroName)
     if not readfile or not isfile then
-        updateMacroStatus("Executor lacks readfile support")
+        updateInGameStatus("Executor lacks readfile support")
         return false
     end
     local cleanName = macroName:gsub("[^%w_%-]", "")
@@ -1211,7 +1222,7 @@ local function loadMacroFromJSON(macroName)
         RecordedActions = {}
         lastRecordedDurationSec = 0
         updateRecordIndicator()
-        updateMacroStatus("Ready (Per-Slot Smart Path %)")
+        updateInGameStatus("Auto-Running (" .. Config.PlacementMode .. ")")
         return false
     end
 
@@ -1225,11 +1236,11 @@ local function loadMacroFromJSON(macroName)
         local lastStep = RecordedActions[#RecordedActions]
         lastRecordedDurationSec = (lastStep and tonumber(lastStep.Time)) or 0
         updateRecordIndicator()
-        updateMacroStatus("Loaded '" .. cleanName .. "' (" .. #RecordedActions .. " steps)")
+        updateInGameStatus("Loaded '" .. cleanName .. "' (" .. #RecordedActions .. " steps)")
         return true
     else
         RecordedActions = {}
-        updateMacroStatus("Corrupt JSON in " .. cleanName)
+        updateInGameStatus("Corrupt JSON in " .. cleanName)
         return false
     end
 end
@@ -1352,9 +1363,6 @@ local function didGameShowMaxCapAlert()
     return false
 end
 
--- ============================================================================
--- LIVE ENEMY TRAIL RECORDER (BACKUP FOR CUSTOM/EVENT MAPS WITHOUT NUMBERED NODES)
--- ============================================================================
 local function sampleLiveEnemyPath()
     if not isInActiveMatch() then return end
     local enemiesFolder = workspace:FindFirstChild("_ENEMIES") or workspace:FindFirstChild("Enemies")
@@ -1378,9 +1386,6 @@ local function sampleLiveEnemyPath()
     end
 end
 
--- ============================================================================
--- STRICT VALIDATED ALL-MAP PATH DISCOVERY
--- ============================================================================
 local function validateWaypointChain(orderedPoints, playerPos)
     if not orderedPoints or #orderedPoints < 2 then return false end
 
@@ -1494,21 +1499,24 @@ local function getActiveMapWaypoints()
     return cachedMapWaypoints, cachedPathSourceLabel
 end
 
--- ============================================================================
--- VISUAL 3D MARKER AT EXACT CHOSEN PATH %
--- ============================================================================
 local function updateSmartPathMarker(targetPos)
-    if not isInstanceAlive() or not Config.ShowPathMarker or not isInActiveMatch() or not targetPos then
+    if targetPos then
+        LastMarkerPosition = targetPos
+    end
+
+    local posToUse = targetPos or LastMarkerPosition
+    if not isInstanceAlive() or not Config.ShowPathMarker or not isInActiveMatch() or not posToUse then
         destroyPathMarker()
         return
     end
+
+    local diameter = math.clamp(tonumber(Config.MarkerSize) or 10, 2, 40)
 
     if not PathMarkerPart or not PathMarkerPart.Parent then
         destroyPathMarker()
         local marker = Instance.new("Part")
         marker.Name = "AA_SmartPathMarker"
         marker.Shape = Enum.PartType.Cylinder
-        marker.Size = Vector3.new(0.4, 7.5, 7.5)
         marker.Material = Enum.Material.Neon
         marker.Color = Color3.fromRGB(0, 225, 255)
         marker.Transparency = 0.45
@@ -1520,12 +1528,33 @@ local function updateSmartPathMarker(targetPos)
         PathMarkerPart = marker
     end
 
-    PathMarkerPart.CFrame = CFrame.new(targetPos + Vector3.new(0, 0.35, 0)) * CFrame.Angles(0, 0, math.rad(90))
+    PathMarkerPart.Size = Vector3.new(0.35, diameter, diameter)
+    PathMarkerPart.CFrame = CFrame.new(posToUse + Vector3.new(0, 0.35, 0)) * CFrame.Angles(0, 0, math.rad(90))
 end
 
--- ============================================================================
--- SINGLE-AREA TIGHT POCKET PLACEMENT + OUT-OF-BOUNDS & ROOF GUARD
--- ============================================================================
+local function isDebrisOrDecorativeProp(part)
+    if not part or not part:IsA("BasePart") then return true end
+    if not part.CanCollide or part.Transparency >= 0.95 then
+        return true
+    end
+
+    if part.Size.Magnitude < 4.5 then
+        return true
+    end
+
+    local current = part.Parent
+    while current and current ~= workspace do
+        local pn = current.Name:lower()
+        if pn == "debris" or pn == "props" or pn == "details" or pn == "foliage"
+            or pn == "effects" or pn == "vfx" or pn == "railing" or pn == "railings"
+            or pn == "fence" or pn == "fences" or pn == "decor" then
+            return true
+        end
+        current = current.Parent
+    end
+    return false
+end
+
 local function buildPlacementRaycastParams()
     local rayParams = RaycastParams.new()
     rayParams.FilterType = Enum.RaycastFilterType.Exclude
@@ -1536,31 +1565,47 @@ local function buildPlacementRaycastParams()
     if enemiesFolder then table.insert(excludeList, enemiesFolder) end
     if LocalPlayer.Character then table.insert(excludeList, LocalPlayer.Character) end
     if PathMarkerPart then table.insert(excludeList, PathMarkerPart) end
+
+    for _, folderName in ipairs({ "Debris", "Effects", "VFX", "_EFFECTS", "Props" }) do
+        local f = workspace:FindFirstChild(folderName, true)
+        if f then table.insert(excludeList, f) end
+    end
+
     rayParams.FilterDescendantsInstances = excludeList
     return rayParams
 end
 
-local function isPositionOccupiedByUnit(pos, minSpacing)
+local function checkUnitObstructionAtPos(pos)
     local unitsFolder = workspace:FindFirstChild("_UNITS") or workspace:FindFirstChild("Units")
-    if not unitsFolder then return false end
-    local spacing = minSpacing or 3.1
+    if not unitsFolder then return false, false end
+
+    local blockedByOtherPlayer = false
     for _, unitModel in ipairs(unitsFolder:GetChildren()) do
-        if (unitModel:GetPivot().Position - pos).Magnitude < spacing then
-            return true
+        local dist = (unitModel:GetPivot().Position - pos).Magnitude
+        local owned = isOwnedByLocalPlayer(unitModel)
+        local minSpacing = owned and 3.6 or 4.6
+        if dist < minSpacing then
+            if not owned then
+                blockedByOtherPlayer = true
+            end
+            return true, blockedByOtherPlayer
         end
     end
-    return false
+    return false, false
 end
 
-local function isRoadPartName(part)
+local function isRoadOrUnbuildablePart(part)
     if not part then return true end
     local n = part.Name:lower()
-    if n:find("path") or n:find("road") or n:find("track") or n:find("waypoint") or n:find("water") or n:find("lava") or n:find("void") or n:find("barrier") or n:find("border") then
+    if n:find("path") or n:find("road") or n:find("track") or n:find("waypoint")
+        or n:find("water") or n:find("lava") or n:find("void") or n:find("ocean")
+        or n:find("sea") or n:find("river") or n:find("barrier") or n:find("border")
+        or n:find("bridge") or n:find("plank") then
         return true
     end
     if part.Parent then
         local pn = part.Parent.Name:lower()
-        if pn == "path" or pn == "paths" or pn == "road" or pn == "waypoints" then
+        if pn == "path" or pn == "paths" or pn == "road" or pn == "waypoints" or pn == "water" or pn == "bridge" then
             return true
         end
     end
@@ -1568,13 +1613,13 @@ local function isRoadPartName(part)
 end
 
 local function hasClearLineToRoad(unitGroundPos, roadPoint, rayParams)
-    local fromPos = unitGroundPos + Vector3.new(0, 2.2, 0)
-    local toPos = roadPoint + Vector3.new(0, 2.2, 0)
+    local fromPos = unitGroundPos + Vector3.new(0, 2.5, 0)
+    local toPos = roadPoint + Vector3.new(0, 2.5, 0)
     local dir = toPos - fromPos
     if dir.Magnitude < 0.5 then return true end
 
     local wallHit = workspace:Raycast(fromPos, dir, rayParams)
-    if wallHit and wallHit.Instance and wallHit.Instance.CanCollide and not isRoadPartName(wallHit.Instance) then
+    if wallHit and wallHit.Instance and not isDebrisOrDecorativeProp(wallHit.Instance) and not isRoadOrUnbuildablePart(wallHit.Instance) then
         return false
     end
     return true
@@ -1614,6 +1659,7 @@ local function getExactPointAtPathPercent(waypoints, percent)
     return pointOnPath, forwardDir
 end
 
+-- Returns: spawnCFrame, isCliff, blockReason ("none" | "other_player" | "debris_or_water")
 local function findBestPocketPositionAtPoint(pointOnPath, forwardDir, isHillUnit)
     local rayParams = buildPlacementRaycastParams()
 
@@ -1632,18 +1678,22 @@ local function findBestPocketPositionAtPoint(pointOnPath, forwardDir, isHillUnit
     local rightDir = flatDir:Cross(Vector3.new(0, 1, 0)).Unit
 
     local candidates = {}
+    local sawOtherPlayerUnit = false
+    local sawDebrisOrWater = false
 
-    if isHillUnit and Config.SmartCliffSearch then
+    if isHillUnit then
         for radius = 4, Config.CliffSearchRadius, 3 do
             for angleDeg = 0, 340, 20 do
                 local rad = math.rad(angleDeg)
                 local sampleXZ = exactRoadAnchor + Vector3.new(math.cos(rad) * radius, 0, math.sin(rad) * radius)
-                local hit = workspace:Raycast(Vector3.new(sampleXZ.X, roadY + 20, sampleXZ.Z), Vector3.new(0, -24, 0), rayParams)
+                local hit = workspace:Raycast(Vector3.new(sampleXZ.X, roadY + 22, sampleXZ.Z), Vector3.new(0, -26, 0), rayParams)
 
-                if hit and hit.Instance and hit.Instance.CanCollide and hit.Normal.Y >= 0.94 and not isRoadPartName(hit.Instance) then
+                if hit and hit.Instance and not isDebrisOrDecorativeProp(hit.Instance) and hit.Normal.Y >= 0.93 and not isRoadOrUnbuildablePart(hit.Instance) then
                     local heightDiff = hit.Position.Y - roadY
-                    if heightDiff >= 3.2 and heightDiff <= 18.0 then
-                        if not isPositionOccupiedByUnit(hit.Position, 3.1) then
+                    if heightDiff >= 3.2 and heightDiff <= 20.0 then
+                        local occupied, byOtherPlayer = checkUnitObstructionAtPos(hit.Position)
+                        if byOtherPlayer then sawOtherPlayerUnit = true end
+                        if not occupied and not isCoordRejected(hit.Position) then
                             table.insert(candidates, {
                                 pos = hit.Position,
                                 dist = (hit.Position - exactRoadAnchor).Magnitude,
@@ -1651,38 +1701,56 @@ local function findBestPocketPositionAtPoint(pointOnPath, forwardDir, isHillUnit
                             })
                         end
                     end
+                else
+                    sawDebrisOrWater = true
                 end
             end
         end
 
         if #candidates > 0 then
             table.sort(candidates, function(a, b) return a.dist < b.dist end)
-            return CFrame.new(candidates[1].pos), true
+            return CFrame.new(candidates[1].pos), true, "none"
         end
     end
 
-    local sideDistances = { Config.PathSideOffset, Config.PathSideOffset + 2.5, Config.PathSideOffset + 5.0, Config.PathSideOffset + 7.5, 3.8 }
-    local alongOffsets = { 0, 2.5, -2.5, 5.0, -5.0, 7.5, -7.5, 10.0, -10.0 }
+    local sideDistances = {
+        Config.PathSideOffset,
+        Config.PathSideOffset + 2.5,
+        Config.PathSideOffset + 5.0,
+        Config.PathSideOffset + 8.0,
+        Config.PathSideOffset + 11.5,
+        3.8
+    }
+    local alongOffsets = { 0, 3.0, -3.0, 6.0, -6.0, 9.5, -9.5, 13.5, -13.5, 18.0, -18.0 }
 
     for _, along in ipairs(alongOffsets) do
         for _, sideDist in ipairs(sideDistances) do
             for _, sideSign in ipairs({ 1, -1 }) do
                 local testXZ = exactRoadAnchor + (rightDir * (sideDist * sideSign)) + (flatDir * along)
-                local hit = workspace:Raycast(Vector3.new(testXZ.X, roadY + 6, testXZ.Z), Vector3.new(0, -12, 0), rayParams)
+                local hit = workspace:Raycast(Vector3.new(testXZ.X, roadY + 7, testXZ.Z), Vector3.new(0, -14, 0), rayParams)
 
-                if hit and hit.Instance and hit.Instance.CanCollide and hit.Normal.Y >= 0.95 then
+                if hit and hit.Instance and not isDebrisOrDecorativeProp(hit.Instance) and hit.Normal.Y >= 0.94 then
                     local elevDiff = math.abs(hit.Position.Y - roadY)
-                    if elevDiff <= 2.8 and not isRoadPartName(hit.Instance) then
-                        if not isPositionOccupiedByUnit(hit.Position, 3.1) then
+                    if elevDiff <= 3.2 and not isRoadOrUnbuildablePart(hit.Instance) then
+                        local occupied, byOtherPlayer = checkUnitObstructionAtPos(hit.Position)
+                        if byOtherPlayer then sawOtherPlayerUnit = true end
+
+                        if not occupied and not isCoordRejected(hit.Position) then
                             if hasClearLineToRoad(hit.Position, exactRoadAnchor, rayParams) then
                                 table.insert(candidates, {
                                     pos = hit.Position,
                                     dist = (hit.Position - exactRoadAnchor).Magnitude,
                                     isCliff = false
                                 })
+                            else
+                                sawDebrisOrWater = true
                             end
                         end
+                    else
+                        sawDebrisOrWater = true
                     end
+                else
+                    sawDebrisOrWater = true
                 end
             end
         end
@@ -1690,10 +1758,15 @@ local function findBestPocketPositionAtPoint(pointOnPath, forwardDir, isHillUnit
 
     if #candidates > 0 then
         table.sort(candidates, function(a, b) return a.dist < b.dist end)
-        return CFrame.new(candidates[1].pos), false
+        return CFrame.new(candidates[1].pos), false, "none"
     end
 
-    return nil, false
+    if sawOtherPlayerUnit then
+        return nil, false, "other_player"
+    elseif sawDebrisOrWater then
+        return nil, false, "debris_or_water"
+    end
+    return nil, false, "blocked"
 end
 
 local function detectUnitPlacementType(slotContainer)
@@ -1731,57 +1804,48 @@ local function getEquippedUnitsInfo()
     end
 
     if #units == 0 then
-        local foundEntries = {}
-        for _, root in ipairs({ PlayerGui, LocalPlayer }) do
-            for _, obj in ipairs(root:GetDescendants()) do
-                if obj.GetAttributes then
-                    for attrKey, attrVal in pairs(obj:GetAttributes()) do
-                        local s = tostring(attrVal)
-                        local keyLower = tostring(attrKey):lower()
-                        if isStrictGUID(s) or ((keyLower == "uuid" or keyLower == "unit_uuid" or keyLower == "unituuid") and #s >= 8) then
-                            if not seen[s] then
-                                seen[s] = true
-                                local gui = obj:IsA("GuiObject") and obj or obj:FindFirstAncestorWhichIsA("GuiObject")
-                                local posX = gui and gui.AbsolutePosition.X or (#foundEntries * 100)
-                                table.insert(foundEntries, {
-                                    uuid = s,
-                                    isHill = detectUnitPlacementType(gui),
-                                    posX = posX
-                                })
-                            end
-                        end
-                    end
+        local hotbarRoots = {}
+        for _, gui in ipairs(PlayerGui:GetChildren()) do
+            if gui:IsA("ScreenGui") and gui.Enabled then
+                local gn = gui.Name:lower()
+                if gn:find("hud") or gn:find("bottom") or gn:find("hotbar") or gn:find("unit") or gn:find("troop") or gn:find("loadout") then
+                    table.insert(hotbarRoots, gui)
                 end
+            end
+        end
 
-                if obj:IsA("StringValue") then
-                    local val = tostring(obj.Value)
-                    local nameLower = obj.Name:lower()
-                    if isStrictGUID(val) or ((nameLower == "uuid" or nameLower == "unit_uuid" or nameLower == "unituuid") and #val >= 8) then
-                        if not seen[val] then
-                            seen[val] = true
-                            local gui = obj:FindFirstAncestorWhichIsA("GuiObject")
-                            local posX = gui and gui.AbsolutePosition.X or (#foundEntries * 100)
-                            table.insert(foundEntries, {
-                                uuid = val,
-                                isHill = detectUnitPlacementType(gui),
-                                posX = posX
-                            })
+        local foundEntries = {}
+        for _, root in ipairs(hotbarRoots) do
+            for _, obj in ipairs(root:GetDescendants()) do
+                if obj:IsA("GuiObject") and isGuiActuallyVisible(obj) and obj.AbsolutePosition.Y >= (workspace.CurrentCamera.ViewportSize.Y * 0.72) then
+                    if obj.GetAttributes then
+                        for attrKey, attrVal in pairs(obj:GetAttributes()) do
+                            local s = tostring(attrVal)
+                            local keyLower = tostring(attrKey):lower()
+                            if isStrictGUID(s) and (keyLower:find("uuid") or keyLower:find("id") or keyLower:find("unit")) then
+                                if not seen[s] then
+                                    seen[s] = true
+                                    table.insert(foundEntries, {
+                                        uuid = s,
+                                        isHill = detectUnitPlacementType(obj),
+                                        posX = obj.AbsolutePosition.X
+                                    })
+                                end
+                            end
                         end
                     end
                 end
             end
         end
 
-        if #foundEntries > 0 then
+        if #foundEntries > 0 and #foundEntries <= 6 then
             table.sort(foundEntries, function(a, b) return a.posX < b.posX end)
             for idx, entry in ipairs(foundEntries) do
-                if idx <= 6 then
-                    table.insert(units, {
-                        uuid = entry.uuid,
-                        slotIndex = idx,
-                        isHill = entry.isHill or (slotHillOverrides[idx] == true)
-                    })
-                end
+                table.insert(units, {
+                    uuid = entry.uuid,
+                    slotIndex = idx,
+                    isHill = entry.isHill or (slotHillOverrides[idx] == true)
+                })
             end
         end
     end
@@ -1819,7 +1883,7 @@ local function placeViaHotbarKeyAndClick(slotIndex, worldPos)
         end
 
         cam.CameraType = Enum.CameraType.Scriptable
-        cam.CFrame = CFrame.lookAt(worldPos + Vector3.new(0, 18, 0.5), worldPos)
+        cam.CFrame = CFrame.lookAt(worldPos + Vector3.new(0, 20, 0.5), worldPos)
         RunService.RenderStepped:Wait()
 
         local screenPt = cam:WorldToViewportPoint(worldPos)
@@ -1827,7 +1891,7 @@ local function placeViaHotbarKeyAndClick(slotIndex, worldPos)
         VirtualInputManager:SendKeyEvent(true, key, false, game)
         task.wait(0.04)
         VirtualInputManager:SendKeyEvent(false, key, false, game)
-        task.wait(0.06)
+        task.wait(0.07)
 
         VirtualInputManager:SendMouseMoveEvent(screenPt.X - 2, screenPt.Y - 2, game)
         RunService.RenderStepped:Wait()
@@ -1837,7 +1901,7 @@ local function placeViaHotbarKeyAndClick(slotIndex, worldPos)
         VirtualInputManager:SendMouseButtonEvent(screenPt.X, screenPt.Y, 0, true, game, 1)
         task.wait(0.05)
         VirtualInputManager:SendMouseButtonEvent(screenPt.X, screenPt.Y, 0, false, game, 1)
-        task.wait(0.08)
+        task.wait(0.09)
     end)
 
     pcall(function()
@@ -1859,7 +1923,7 @@ local function invokeSpawnUnitVerified(spawnRemote, unitInfo, spawnCFrame)
     local useHotbar = type(unitInfo) == "table" and unitInfo.useHotbarKey
     local slotIndex = type(unitInfo) == "table" and unitInfo.slotIndex or 1
 
-    if not useHotbar and spawnRemote then
+    if not useHotbar and spawnRemote and isStrictGUID(uuid) then
         pcall(function()
             if spawnRemote:IsA("RemoteFunction") then
                 spawnRemote:InvokeServer(uuid, spawnCFrame)
@@ -1938,23 +2002,32 @@ local function runRecordedPlayback()
 
     local step = RecordedActions[PlaybackStepIndex]
     if not step then
-        updateMacroStatus("Playback Complete (" .. #RecordedActions .. "/" .. #RecordedActions .. ")")
+        allUnitsPlacedLocked = true
+        updateInGameStatus("Playback Complete (" .. #RecordedActions .. "/" .. #RecordedActions .. ") — Locked")
         return
     end
     if (os.clock() - PlaybackStartTime) < (step.Time or 0) then
         local waitLeft = math.max(0, (step.Time or 0) - (os.clock() - PlaybackStartTime))
-        updateMacroStatus(string.format("Playing Step %d/%d (next in %.1fs)", PlaybackStepIndex, #RecordedActions, waitLeft))
+        updateInGameStatus(string.format("Playing Step %d/%d (next in %.1fs)", PlaybackStepIndex, #RecordedActions, waitLeft))
         return
     end
 
-    if step.Action == "Place" and Config.AutoPlace then
+    if step.Action == "Place" then
+        if not Config.AutoPlace then
+            updateInGameStatus("Auto-Place OFF — Holding at Step " .. PlaybackStepIndex)
+            return
+        end
         local spawnRemote = c2s:FindFirstChild("spawn_unit") or c2s:FindFirstChild("request_spawn_unit")
         local cf = deserializeCFrame(step.CFrame)
         if invokeSpawnUnitVerified(spawnRemote, step.UnitUUID, cf) then
-            updateMacroStatus("Played Step " .. PlaybackStepIndex .. "/" .. #RecordedActions .. " (Placed)")
+            updateInGameStatus("Played Step " .. PlaybackStepIndex .. "/" .. #RecordedActions .. " (Placed)")
             PlaybackStepIndex += 1
         end
-    elseif step.Action == "Upgrade" and Config.AutoUpgrade then
+    elseif step.Action == "Upgrade" then
+        if not Config.AutoUpgrade then
+            updateInGameStatus("Auto-Upgrade OFF — Holding at Step " .. PlaybackStepIndex)
+            return
+        end
         if getCurrentWave() > Config.MaxUpgradeWave then
             PlaybackStepIndex += 1
             return
@@ -1967,7 +2040,7 @@ local function runRecordedPlayback()
                 else upgradeRemote:FireServer(unitModel) end
             end)
             if ok then
-                updateMacroStatus("Played Step " .. PlaybackStepIndex .. "/" .. #RecordedActions .. " (Upgraded)")
+                updateInGameStatus("Played Step " .. PlaybackStepIndex .. "/" .. #RecordedActions .. " (Upgraded)")
                 PlaybackStepIndex += 1
             end
         end
@@ -1989,7 +2062,7 @@ end
 local function areAllSlotsFinished(equippedUnits)
     for _, unitInfo in ipairs(equippedUnits) do
         local slotIdx = unitInfo.slotIndex
-        local targetMax = Config.SlotMaxUnits[slotIdx] or 0
+        local targetMax = math.floor(tonumber(Config.SlotMaxUnits[slotIdx]) or 0)
         local placed = smartPlacedCounts[slotIdx] or 0
         if targetMax > 0 and placed < targetMax and not slotCappedInGame[slotIdx] then
             return false
@@ -1998,136 +2071,203 @@ local function areAllSlotsFinished(equippedUnits)
     return true
 end
 
-local function getTotalPlacedAndTarget(equippedUnits)
-    local totalPlaced, totalTarget = 0, 0
-    for _, unitInfo in ipairs(equippedUnits) do
-        local slotIdx = unitInfo.slotIndex
-        local targetMax = Config.SlotMaxUnits[slotIdx] or 0
-        local placed = smartPlacedCounts[slotIdx] or 0
-        totalPlaced += placed
-        totalTarget += (slotCappedInGame[slotIdx] and placed or targetMax)
+local function lockAllRemainingSlots()
+    allUnitsPlacedLocked = true
+    for i = 1, 6 do
+        slotCappedInGame[i] = true
     end
-    return totalPlaced, totalTarget
+end
+
+local function runAutoUpgrades(c2s)
+    if not Config.AutoUpgrade or getCurrentWave() > Config.MaxUpgradeWave then return end
+    local upgradeRemote = c2s:FindFirstChild("upgrade_unit_ingame") or c2s:FindFirstChild("upgrade_unit")
+    local unitsFolder = workspace:FindFirstChild("_UNITS") or workspace:FindFirstChild("Units")
+    if upgradeRemote and unitsFolder then
+        for _, unitModel in ipairs(unitsFolder:GetChildren()) do
+            if not isInstanceAlive() or Config.Paused or not Config.AutoUpgrade then return end
+            if isOwnedByLocalPlayer(unitModel) then
+                pcall(function()
+                    if upgradeRemote:IsA("RemoteFunction") then upgradeRemote:InvokeServer(unitModel)
+                    elseif upgradeRemote:IsA("RemoteEvent") then upgradeRemote:FireServer(unitModel) end
+                end)
+                task.wait(0.15)
+            end
+        end
+    end
 end
 
 local function runSmartPathPlacement()
     if not isInstanceAlive() then return end
     local c2s = getEndpoints()
     if not c2s then
-        updateMacroStatus("Waiting for ReplicatedStorage.endpoints...")
+        updateInGameStatus("Waiting for stage to load...")
         return
     end
 
     local waypoints, pathSource = getActiveMapWaypoints()
     if not waypoints or #waypoints < 2 then
-        updateMacroStatus("Locking onto map road (" .. pathSource .. ")...")
+        updateInGameStatus("Locking onto map road (" .. pathSource .. ")...")
         return
     end
 
-    local pointOnPath, forwardDir = getExactPointAtPathPercent(waypoints, Config.PathPercent)
+    local pointOnPath, forwardDir = getExactPointAtPathPercent(waypoints, activePathPercent)
     if not pointOnPath then return end
 
+    -- Keep 3D marker updated passively without touching camera or placing anything
+    updateSmartPathMarker(pointOnPath)
+
+    -- HARD LOCK: Once all units are placed, NEVER attempt placement again this match
+    if allUnitsPlacedLocked then
+        local onField = countMyPlacedUnits()
+        updateInGameStatus(string.format(
+            "All Units Placed (%d on field — Locked) | %s",
+            onField,
+            Config.AutoUpgrade and "Auto-Upgrading..." or "Auto-Upgrade OFF"
+        ))
+        runAutoUpgrades(c2s)
+        return
+    end
+
     local equippedUnits = getEquippedUnitsInfo()
+    local configuredTotal = getConfiguredTotalUnits()
+    local currentOnField = countMyPlacedUnits()
 
-    if Config.AutoPlace then
-        if areAllSlotsFinished(equippedUnits) then
-            findBestPocketPositionAtPoint(pointOnPath, forwardDir, false)
-            local totalPlaced, totalTarget = getTotalPlacedAndTarget(equippedUnits)
-            updateMacroStatus(string.format(
-                "All Units Placed (%d/%d) at %d%% — %s",
-                totalPlaced,
-                totalTarget,
-                Config.PathPercent,
-                Config.AutoUpgrade and "Upgrading..." or "Done"
-            ))
-        else
-            local spawnRemote = c2s:FindFirstChild("spawn_unit") or c2s:FindFirstChild("request_spawn_unit")
+    if not Config.AutoPlace then
+        updateInGameStatus(string.format(
+            "Auto-Place OFF (Manual Test) — %s",
+            Config.AutoUpgrade and "Auto-Upgrade ON" or "Auto-Upgrade OFF"
+        ))
+        runAutoUpgrades(c2s)
+        return
+    end
 
-            for _, unitInfo in ipairs(equippedUnits) do
-                if not isInstanceAlive() or not Config.MacroEnabled then return end
-                local slotIdx = unitInfo.slotIndex
-                local targetMax = Config.SlotMaxUnits[slotIdx] or 0
-                smartPlacedCounts[slotIdx] = smartPlacedCounts[slotIdx] or 0
+    -- Check if all configured units are already placed on the field or all slots finished
+    if configuredTotal <= 0 or currentOnField >= configuredTotal or areAllSlotsFinished(equippedUnits) then
+        allUnitsPlacedLocked = true
+        updateInGameStatus(string.format(
+            "All Units Placed (%d on field — Locked) | %s",
+            currentOnField,
+            Config.AutoUpgrade and "Auto-Upgrading..." or "Auto-Upgrade OFF"
+        ))
+        runAutoUpgrades(c2s)
+        return
+    end
 
-                local lastAttempt = slotLastAttemptTime[slotIdx] or 0
-                local cooldownReady = (os.clock() - lastAttempt) >= 1.5
+    local spawnRemote = c2s:FindFirstChild("spawn_unit") or c2s:FindFirstChild("request_spawn_unit")
 
-                if targetMax > 0 and smartPlacedCounts[slotIdx] < targetMax and not slotCappedInGame[slotIdx] and cooldownReady then
-                    slotLastAttemptTime[slotIdx] = os.clock()
+    for _, unitInfo in ipairs(equippedUnits) do
+        if not isInstanceAlive() or Config.Paused or not Config.AutoPlace or allUnitsPlacedLocked then break end
 
-                    local wantHill = unitInfo.isHill or (slotHillOverrides[slotIdx] == true)
-                    local spawnCFrame, placedOnCliff = findBestPocketPositionAtPoint(
-                        pointOnPath,
-                        forwardDir,
-                        wantHill
-                    )
+        -- Re-check global field count before every single slot attempt
+        if countMyPlacedUnits() >= configuredTotal or didGameShowMaxCapAlert() then
+            lockAllRemainingSlots()
+            break
+        end
 
-                    if not spawnCFrame then
-                        updateMacroStatus(string.format("No clear off-road spot near %d%% (%s)", Config.PathPercent, pathSource))
+        local slotIdx = unitInfo.slotIndex
+        local targetMax = math.floor(tonumber(Config.SlotMaxUnits[slotIdx]) or 0)
+        smartPlacedCounts[slotIdx] = smartPlacedCounts[slotIdx] or 0
+
+        local lastAttempt = slotLastAttemptTime[slotIdx] or 0
+        local cooldownReady = (os.clock() - lastAttempt) >= 0.85
+
+        if targetMax > 0 and smartPlacedCounts[slotIdx] < targetMax and not slotCappedInGame[slotIdx] and cooldownReady then
+            slotLastAttemptTime[slotIdx] = os.clock()
+
+            local wantHill = unitInfo.isHill or (slotHillOverrides[slotIdx] == true)
+            local spawnCFrame, placedOnCliff, blockReason = findBestPocketPositionAtPoint(
+                pointOnPath,
+                forwardDir,
+                wantHill
+            )
+
+            if not spawnCFrame then
+                local crowdedPct = activePathPercent
+                local newPct = stepDownPathPercentOnCrowded()
+                local reasonText = (blockReason == "other_player") and "Other player's unit"
+                    or ((blockReason == "debris_or_water") and "Debris / bridge / water" or "Crowded")
+
+                updateInGameStatus(string.format(
+                    "%s at %d%% — Subtracting to %d%%...",
+                    reasonText,
+                    crowdedPct,
+                    newPct
+                ))
+                pointOnPath, forwardDir = getExactPointAtPathPercent(waypoints, activePathPercent)
+                if pointOnPath then
+                    spawnCFrame, placedOnCliff = findBestPocketPositionAtPoint(pointOnPath, forwardDir, wantHill)
+                end
+            end
+
+            if not spawnCFrame then
+                updateInGameStatus(string.format("Scanning open bank near %d%% (%s)...", activePathPercent, pathSource))
+            else
+                updateInGameStatus(string.format(
+                    "%s | %d%% — Placing Slot %d (%d/%d)...",
+                    pathSource,
+                    activePathPercent,
+                    slotIdx,
+                    smartPlacedCounts[slotIdx] + 1,
+                    targetMax
+                ))
+
+                if invokeSpawnUnitVerified(spawnRemote, unitInfo, spawnCFrame) then
+                    smartPlacedCounts[slotIdx] += 1
+                    slotZeroPlaceAttempts[slotIdx] = 0
+                    slotConsecutiveFailsAfterPlace[slotIdx] = 0
+                    updateInGameStatus(string.format(
+                        "Placed Slot %d (%d/%d) at %d%% [%s]",
+                        slotIdx,
+                        smartPlacedCounts[slotIdx],
+                        targetMax,
+                        activePathPercent,
+                        placedOnCliff and "Cliff" or "Ground"
+                    ))
+                    task.wait(0.2)
+                else
+                    recordRejectedCoord(spawnCFrame.Position)
+                    local nextPocket = findBestPocketPositionAtPoint(pointOnPath, forwardDir, not wantHill)
+                    if not nextPocket then
+                        stepDownPathPercentOnCrowded()
+                    end
+
+                    if didGameShowMaxCapAlert() then
+                        lockAllRemainingSlots()
+                        updateInGameStatus(string.format("Max Unit Cap Reached (%d placed) — Locked", countMyPlacedUnits()))
+                        break
                     else
-                        updateMacroStatus(string.format(
-                            "%s | %d%% — Placing Slot %d (%d/%d)...",
-                            pathSource,
-                            Config.PathPercent,
-                            slotIdx,
-                            smartPlacedCounts[slotIdx] + 1,
-                            targetMax
-                        ))
-
-                        if invokeSpawnUnitVerified(spawnRemote, unitInfo, spawnCFrame) then
-                            smartPlacedCounts[slotIdx] += 1
-                            slotConsecutiveFailsAfterPlace[slotIdx] = 0
-                            updateMacroStatus(string.format(
-                                "Placed Slot %d (%d/%d) at %d%% [%s]",
-                                slotIdx,
-                                smartPlacedCounts[slotIdx],
-                                targetMax,
-                                Config.PathPercent,
-                                placedOnCliff and "Cliff" or "Ground"
-                            ))
-                            task.wait(0.25)
-                        else
-                            -- Stop spamming if the game indicates this unit already hit its in-game cap
-                            if didGameShowMaxCapAlert() then
+                        slotHillOverrides[slotIdx] = not wantHill
+                        if smartPlacedCounts[slotIdx] == 0 then
+                            -- Lock empty / unequipped hotbar slots after 3 failed attempts so they never loop forever
+                            slotZeroPlaceAttempts[slotIdx] = (slotZeroPlaceAttempts[slotIdx] or 0) + 1
+                            if slotZeroPlaceAttempts[slotIdx] >= 3 then
                                 slotCappedInGame[slotIdx] = true
-                                updateMacroStatus(string.format("Slot %d hit in-game cap (%d placed) — Locked", slotIdx, smartPlacedCounts[slotIdx]))
-                            else
-                                if Config.SmartCliffSearch then
-                                    slotHillOverrides[slotIdx] = not wantHill
-                                end
-                                if smartPlacedCounts[slotIdx] >= 1 then
-                                    slotConsecutiveFailsAfterPlace[slotIdx] = (slotConsecutiveFailsAfterPlace[slotIdx] or 0) + 1
-                                    if slotConsecutiveFailsAfterPlace[slotIdx] >= 4 then
-                                        slotCappedInGame[slotIdx] = true
-                                        updateMacroStatus(string.format("Slot %d capped at %d unit(s) — Locked", slotIdx, smartPlacedCounts[slotIdx]))
-                                    end
-                                end
+                                updateInGameStatus(string.format("Slot %d empty/unavailable — Locked", slotIdx))
+                            end
+                        else
+                            slotConsecutiveFailsAfterPlace[slotIdx] = (slotConsecutiveFailsAfterPlace[slotIdx] or 0) + 1
+                            if slotConsecutiveFailsAfterPlace[slotIdx] >= 3 then
+                                slotCappedInGame[slotIdx] = true
+                                updateInGameStatus(string.format("Slot %d capped at %d unit(s) — Locked", slotIdx, smartPlacedCounts[slotIdx]))
                             end
                         end
                     end
                 end
             end
         end
-    else
-        findBestPocketPositionAtPoint(pointOnPath, forwardDir, false)
     end
 
-    if Config.AutoUpgrade and getCurrentWave() <= Config.MaxUpgradeWave then
-        local upgradeRemote = c2s:FindFirstChild("upgrade_unit_ingame") or c2s:FindFirstChild("upgrade_unit")
-        local unitsFolder = workspace:FindFirstChild("_UNITS") or workspace:FindFirstChild("Units")
-        if upgradeRemote and unitsFolder then
-            for _, unitModel in ipairs(unitsFolder:GetChildren()) do
-                if not isInstanceAlive() or not Config.MacroEnabled then return end
-                if isOwnedByLocalPlayer(unitModel) then
-                    pcall(function()
-                        if upgradeRemote:IsA("RemoteFunction") then upgradeRemote:InvokeServer(unitModel)
-                        elseif upgradeRemote:IsA("RemoteEvent") then upgradeRemote:FireServer(unitModel) end
-                    end)
-                    task.wait(0.15)
-                end
-            end
-        end
+    -- Lock placement immediately once all remaining slots are finished or field target is met
+    if areAllSlotsFinished(equippedUnits) or countMyPlacedUnits() >= configuredTotal then
+        allUnitsPlacedLocked = true
+        updateInGameStatus(string.format(
+            "All Units Placed (%d on field — Locked) | %s",
+            countMyPlacedUnits(),
+            Config.AutoUpgrade and "Auto-Upgrading..." or "Auto-Upgrade OFF"
+        ))
     end
+
+    runAutoUpgrades(c2s)
 end
 
 local function checkReplayScreen()
@@ -2136,28 +2276,26 @@ local function checkReplayScreen()
         if obj:IsA("TextButton") and isGuiActuallyVisible(obj) then
             local txt = obj.Text:lower()
             if txt == "replay" or txt:find("play again") then
-                TotalRunsCompleted += 1
-                local durationSec = math.floor(os.clock() - MatchStartTime)
-                local outcome, rewards = scrapeMatchSummary()
+                if not matchEndReported then
+                    matchEndReported = true
+                    TotalRunsCompleted += 1
+                    local durationSec = math.floor(os.clock() - MatchStartTime)
+                    local outcome, rewards = scrapeMatchSummary()
 
-                if Config.NotifyMatchEnd then
-                    local embedColor = outcome:lower():find("defeat") and 15158332 or 3447003
-                    local stageInfo = Config.SummerEnabled and ("Summer Event (" .. Config.SummerQueueMode .. ")")
-                        or (Config.MistyEnabled and ("Misty Village (" .. Config.MistyQueueMode .. ")")
-                        or (Config.MansionEnabled and ("Infinity Mansion (" .. Config.MansionQueueMode .. ")")
-                        or (Config.WorldName .. " (Act " .. Config.ActNumber .. ")")))
-
-                    task.spawn(sendDiscordWebhook,
-                        "Anime Adventures — " .. outcome,
-                        "Run #" .. tostring(TotalRunsCompleted) .. " has finished.",
-                        embedColor,
-                        {
-                            { name = "Stage / Event", value = stageInfo, inline = true },
-                            { name = "Wave Reached", value = tostring(getCurrentWave()), inline = true },
-                            { name = "Clear Time", value = string.format("%dm %02ds", math.floor(durationSec / 60), durationSec % 60), inline = true },
-                            { name = "Detected Rewards", value = rewards, inline = false }
-                        }
-                    )
+                    if Config.NotifyMatchEnd then
+                        local embedColor = outcome:lower():find("defeat") and 15158332 or 3447003
+                        task.spawn(sendDiscordWebhook,
+                            "Anime Adventures — " .. outcome,
+                            "Run #" .. tostring(TotalRunsCompleted) .. " has finished.",
+                            embedColor,
+                            {
+                                { name = "AFK Mode", value = Config.ActiveFarmMode, inline = true },
+                                { name = "Wave Reached", value = tostring(getCurrentWave()), inline = true },
+                                { name = "Clear Time", value = string.format("%dm %02ds", math.floor(durationSec / 60), durationSec % 60), inline = true },
+                                { name = "Detected Rewards", value = rewards, inline = false }
+                            }
+                        )
+                    end
                 end
 
                 if Config.AutoReplay then
@@ -2169,8 +2307,10 @@ local function checkReplayScreen()
                     PlaybackStartTime = 0
                     MatchStartTime = os.clock()
                     clickGuiButton(obj)
+                    task.wait(3)
+                else
+                    updateInGameStatus("Match Ended — Auto-Replay OFF (Inspect Stats / DMG)")
                 end
-                task.wait(3)
                 break
             end
         end
@@ -2179,16 +2319,30 @@ end
 
 local function runMatchLoop()
     while isInstanceAlive() do
-        if isInActiveMatch() then
+        local inMatchNow = isInActiveMatch()
+
+        -- Automatically reset placement lock whenever transitioning into a new defense stage
+        if inMatchNow and not wasInMatchLastTick then
+            resetSmartPlacementTracking()
+            cachedMapWaypoints = nil
+            liveEnemyTrail = {}
+            trackedEnemyModel = nil
+            PlaybackStepIndex = 1
+            PlaybackStartTime = 0
+            MatchStartTime = os.clock()
+        end
+        wasInMatchLastTick = inMatchNow
+
+        if inMatchNow then
             sampleLiveEnemyPath()
         else
             destroyPathMarker()
         end
 
-        if Config.MacroEnabled and not isRecording and isInActiveMatch() and not solvingCaptcha then
-            if Config.MacroMode == "Recorded JSON" then
+        if not Config.Paused and not isRecording and inMatchNow and not solvingCaptcha then
+            if Config.PlacementMode == "Recorded JSON" then
                 runRecordedPlayback()
-            elseif Config.MacroMode == "Smart Path %" then
+            elseif Config.PlacementMode == "Smart Path %" then
                 runSmartPathPlacement()
             else
                 if #RecordedActions > 0 then
@@ -2198,8 +2352,9 @@ local function runMatchLoop()
                 end
             end
             checkReplayScreen()
-        elseif not Config.MacroEnabled then
+        elseif Config.Paused then
             destroyPathMarker()
+            updateInGameStatus("PAUSED")
         end
         task.wait(Config.MacroLoopDelay)
     end
@@ -2216,15 +2371,15 @@ task.spawn(function()
 end)
 
 -- ============================================================================
--- 7. RAYFIELD UI INITIALIZATION
+-- 7. RAYFIELD UI INITIALIZATION (FULL-AUTO + INDIVIDUAL FEATURE TOGGLES)
 -- ============================================================================
 local Rayfield = loadstring(game:HttpGet("https://sirius.menu/rayfield"))()
 if not isInstanceAlive() then return end
 
 local Window = Rayfield:CreateWindow({
-    Name = "Anime Adventures | Unified Hub (v3.6)",
-    LoadingTitle = "Anime Adventures Suite v3.6",
-    LoadingSubtitle = "Per-Slot Unit Limits • Anti-Spam Guard • Single-Area Smart Path",
+    Name = "Anime Adventures | Full-Auto AFK Hub (v4.1)",
+    LoadingTitle = "Anime Adventures Full-Auto v4.1",
+    LoadingSubtitle = "Hard Placement Lock • 3D Marker Resizer • Obstacle Subtraction",
     ConfigurationSaving = {
         Enabled = true,
         FolderName = "AA_Unified_Hub",
@@ -2246,58 +2401,48 @@ for _, container in ipairs({ CoreGui, PlayerGui }) do
     if RayfieldScreenGui then break end
 end
 
--- TAB 1: EVENTS (SUMMER EVENT, MISTY VILLAGE, INFINITY MANSION & PORTALS)
-local EventsTab = Window:CreateTab("Events (Summer / 3x)", 4483362458)
+-- TAB 1: FULL-AUTO AFK & INDIVIDUAL TOGGLES
+local MainTab = Window:CreateTab("Full-Auto AFK", 4483362458)
 
-EventStatusLabel = EventsTab:CreateLabel("Event Status: Idle")
+LobbyStatusLabel = MainTab:CreateLabel("Lobby / Event Status: Starting Automatically...")
+InGameStatusLabel = MainTab:CreateLabel("In-Game Status: Ready (Auto-Starts in Match)")
 
-EventsTab:CreateSection("1. Summer Event (Auto-TP to enel_ship._summereventp + Queue + Captcha)")
+MainTab:CreateSection("1. Active AFK Mode (Starts Automatically)")
 
-EventsTab:CreateToggle({
-    Name = "Auto-TP & Farm Summer Event (enel_ship Pod)",
-    CurrentValue = Config.SummerEnabled,
-    Flag = "SummerEnabled",
-    Callback = function(Value)
-        Config.SummerEnabled = Value
-        if Value then
-            Config.MistyEnabled = false
-            Config.MansionEnabled = false
-            Config.AutoInventoryPortal = false
-            Config.LobbyEnabled = false
-            if isInLobby() then
-                updateEventStatus("Main Lobby detected — TP'ing to enel_ship._summereventp...")
-                task.spawn(executeSummerEventStep, true)
-            else
-                updateEventStatus("In Defense Stage — Lobby TP paused")
-            end
-        else
-            updateEventStatus("Summer Event Stopped")
+MainTab:CreateDropdown({
+    Name = "Active AFK Mode",
+    Options = {
+        "Summer Event",
+        "Misty Village",
+        "Infinity Mansion",
+        "Standard Lobby",
+        "Inventory Portal",
+        "Stage Only (No Lobby TP)"
+    },
+    CurrentOption = {Config.ActiveFarmMode},
+    MultipleOptions = false,
+    Flag = "ActiveFarmMode",
+    Callback = function(Options)
+        Config.ActiveFarmMode = Options[1]
+        if isInLobby() and not Config.Paused and Config.ActiveFarmMode == "Summer Event" then
+            task.spawn(executeSummerEventStep, true)
         end
     end
 })
 
-EventsTab:CreateDropdown({
-    Name = "Summer Event Choice (Find Match / Play Here)",
+MainTab:CreateDropdown({
+    Name = "Event Queue Choice",
     Options = {"Find Match", "Play Here", "Find Match -> Play Here"},
-    CurrentOption = {Config.SummerQueueMode},
+    CurrentOption = {Config.QueueMode},
     MultipleOptions = false,
-    Flag = "SummerQueueMode",
+    Flag = "QueueMode",
     Callback = function(Options)
-        Config.SummerQueueMode = Options[1]
+        Config.QueueMode = Options[1]
     end
 })
 
-EventsTab:CreateToggle({
-    Name = "Auto-Pick Summer Hunt Wave Cards & Weather",
-    CurrentValue = Config.AutoSummerCards,
-    Flag = "AutoSummerCards",
-    Callback = function(Value)
-        Config.AutoSummerCards = Value
-    end
-})
-
-EventsTab:CreateDropdown({
-    Name = "Summer Hunt Card Priority",
+MainTab:CreateDropdown({
+    Name = "Summer Hunt Wave Card Priority",
     Options = {"Highest SummerPearls %", "Safest / Buffs Only", "Avoid Tsunami"},
     CurrentOption = {Config.SummerCardStrategy},
     MultipleOptions = false,
@@ -2307,114 +2452,61 @@ EventsTab:CreateDropdown({
     end
 })
 
-EventsTab:CreateSection("2. Misty Village Event")
+MainTab:CreateSection("2. Individual Automation Toggles (All ON by Default)")
 
-EventsTab:CreateToggle({
-    Name = "Auto-TP & Farm Misty Village",
-    CurrentValue = Config.MistyEnabled,
-    Flag = "MistyEnabled",
+MainTab:CreateToggle({
+    Name = "Auto-Place Units",
+    CurrentValue = Config.AutoPlace,
+    Flag = "AutoPlace",
     Callback = function(Value)
-        Config.MistyEnabled = Value
+        Config.AutoPlace = Value
         if Value then
-            Config.SummerEnabled = false
-            Config.MansionEnabled = false
-            Config.AutoInventoryPortal = false
-            Config.LobbyEnabled = false
-            updateEventStatus("Misty Village Active (" .. Config.MistyQueueMode .. ")")
+            allUnitsPlacedLocked = false
         end
     end
 })
 
-EventsTab:CreateDropdown({
-    Name = "Misty Village Choice",
-    Options = {"Find Match", "Play Here", "Find Match -> Play Here"},
-    CurrentOption = {Config.MistyQueueMode},
-    MultipleOptions = false,
-    Flag = "MistyQueueMode",
-    Callback = function(Options)
-        Config.MistyQueueMode = Options[1]
-    end
-})
-
-EventsTab:CreateDropdown({
-    Name = "Misty Village Day / Night Priority",
-    Options = {"Prioritize Night", "Night Only", "Day Only", "Any"},
-    CurrentOption = {Config.MistyTimePriority},
-    MultipleOptions = false,
-    Flag = "MistyTimePriority",
-    Callback = function(Options)
-        Config.MistyTimePriority = Options[1]
-    end
-})
-
-EventsTab:CreateButton({
-    Name = "TP to Misty Village Portal Now",
-    Callback = function()
-        if teleportToMistyPortalNow() then
-            task.wait(0.85)
-            executePortalQueueMode("Misty Village", Config.MistyQueueMode, "misty_village")
-        end
-    end
-})
-
-EventsTab:CreateSection("3. Infinity Mansion (Rooms 1–100)")
-
-EventsTab:CreateToggle({
-    Name = "Auto-TP & Farm Infinity Mansion",
-    CurrentValue = Config.MansionEnabled,
-    Flag = "MansionEnabled",
+MainTab:CreateToggle({
+    Name = "Auto-Upgrade Units (Turn OFF to Test Unit DMG)",
+    CurrentValue = Config.AutoUpgrade,
+    Flag = "AutoUpgrade",
     Callback = function(Value)
-        Config.MansionEnabled = Value
-        if Value then
-            Config.SummerEnabled = false
-            Config.MistyEnabled = false
-            Config.AutoInventoryPortal = false
-            Config.LobbyEnabled = false
-            updateEventStatus("Infinity Mansion Active (" .. Config.MansionQueueMode .. ")")
-        end
+        Config.AutoUpgrade = Value
     end
 })
 
-EventsTab:CreateDropdown({
-    Name = "Infinity Mansion Choice",
-    Options = {"Find Match", "Play Here", "Find Match -> Play Here"},
-    CurrentOption = {Config.MansionQueueMode},
-    MultipleOptions = false,
-    Flag = "MansionQueueMode",
-    Callback = function(Options)
-        Config.MansionQueueMode = Options[1]
-    end
-})
-
-EventsTab:CreateButton({
-    Name = "TP to Infinity Mansion Now",
-    Callback = function()
-        if teleportToMansionPortalNow() then
-            task.wait(0.85)
-            executePortalQueueMode("Infinity Mansion", Config.MansionQueueMode, "infinity_mansion")
-        end
-    end
-})
-
-EventsTab:CreateSection("4. Inventory Event Portals (Explosion Mage / Sky Island)")
-
-EventsTab:CreateToggle({
-    Name = "Auto-Open & Start Inventory Portals",
-    CurrentValue = Config.AutoInventoryPortal,
-    Flag = "AutoInventoryPortal",
+MainTab:CreateToggle({
+    Name = "Auto-Replay on Match End (Turn OFF to View Stats)",
+    CurrentValue = Config.AutoReplay,
+    Flag = "AutoReplay",
     Callback = function(Value)
-        Config.AutoInventoryPortal = Value
-        if Value then
-            Config.SummerEnabled = false
-            Config.MistyEnabled = false
-            Config.MansionEnabled = false
-            Config.LobbyEnabled = false
-            updateEventStatus("Inventory Portal Active (" .. Config.InventoryPortalType .. ")")
+        Config.AutoReplay = Value
+    end
+})
+
+MainTab:CreateToggle({
+    Name = "Auto-Pick Summer Wave Cards",
+    CurrentValue = Config.AutoSummerCards,
+    Flag = "AutoSummerCards",
+    Callback = function(Value)
+        Config.AutoSummerCards = Value
+    end
+})
+
+MainTab:CreateToggle({
+    Name = "Pause All AFK Automation",
+    CurrentValue = false,
+    Callback = function(Value)
+        Config.Paused = Value
+        if not Value and isInLobby() and Config.ActiveFarmMode == "Summer Event" then
+            task.spawn(executeSummerEventStep, true)
         end
     end
 })
 
-EventsTab:CreateDropdown({
+MainTab:CreateSection("3. Inventory Portal & Standard Lobby Options")
+
+MainTab:CreateDropdown({
     Name = "Inventory Portal Type",
     Options = {"Explosion Mage Portal", "Sky Island Portal", "Any Event Portal"},
     CurrentOption = {Config.InventoryPortalType},
@@ -2425,174 +2517,190 @@ EventsTab:CreateDropdown({
     end
 })
 
-EventsTab:CreateDropdown({
-    Name = "Inventory Portal Start Mode",
-    Options = {"Start Solo", "Wait for Players"},
-    CurrentOption = {Config.InventoryPortalStartMode},
-    MultipleOptions = false,
-    Flag = "InventoryPortalStartMode",
-    Callback = function(Options)
-        Config.InventoryPortalStartMode = Options[1]
-    end
-})
-
-EventsTab:CreateButton({
-    Name = "Open Inventory Portal Now",
-    Callback = function()
-        openAndStartInventoryPortal()
-    end
-})
-
--- TAB 2: LOBBY & AUTO-TP
-local LobbyTab = Window:CreateTab("Lobby & Auto-TP", 4483362458)
-LobbyTab:CreateSection("Standard Matchmaking Controls")
-
-LobbyTab:CreateToggle({
-    Name = "Enable Lobby Auto-TP & Queue",
-    CurrentValue = Config.LobbyEnabled,
-    Flag = "LobbyEnabled",
-    Callback = function(Value) Config.LobbyEnabled = Value end
-})
-
-LobbyTab:CreateToggle({
-    Name = "Auto-Find Team (Public Pods)",
-    CurrentValue = Config.AutoFindTeam,
-    Flag = "AutoFindTeam",
-    Callback = function(Value) Config.AutoFindTeam = Value end
-})
-
-LobbyTab:CreateSection("Stage Selection")
-LobbyTab:CreateDropdown({
-    Name = "Target Area / Zone",
+MainTab:CreateDropdown({
+    Name = "Standard Lobby Zone",
     Options = {"Story", "Infinite", "Raid", "Challenge"},
     CurrentOption = {Config.TargetZone},
     MultipleOptions = false,
     Flag = "TargetZone",
-    Callback = function(Options) Config.TargetZone = Options[1] end
+    Callback = function(Options)
+        Config.TargetZone = Options[1]
+    end
 })
 
-LobbyTab:CreateInput({
-    Name = "World Identifier",
+MainTab:CreateInput({
+    Name = "Standard Lobby World ID",
     CurrentValue = Config.WorldName,
     PlaceholderText = "e.g. namek, aot, tokyo_ghoul",
     RemoveTextAfterFocusLost = false,
     Flag = "WorldName",
-    Callback = function(Text) Config.WorldName = Text end
+    Callback = function(Text)
+        Config.WorldName = Text
+    end
 })
 
-LobbyTab:CreateDropdown({
-    Name = "Act Number",
+MainTab:CreateDropdown({
+    Name = "Standard Lobby Act",
     Options = {"1", "2", "3", "4", "5", "6"},
     CurrentOption = {Config.ActNumber},
     MultipleOptions = false,
     Flag = "ActNumber",
-    Callback = function(Options) Config.ActNumber = Options[1] end
+    Callback = function(Options)
+        Config.ActNumber = Options[1]
+    end
 })
 
-LobbyTab:CreateDropdown({
-    Name = "Difficulty",
-    Options = {"Normal", "Hard"},
-    CurrentOption = {Config.Difficulty},
-    MultipleOptions = false,
-    Flag = "Difficulty",
-    Callback = function(Options) Config.Difficulty = Options[1] end
+-- TAB 2: UNITS & SMART PATH
+local UnitsTab = Window:CreateTab("Units & Smart Path", 4483362458)
+
+UnitsTab:CreateSection("1. Per-Slot Unit Limits (Slots 1–6 | 0 = Skip Slot)")
+
+for slotIdx = 1, 6 do
+    local capturedSlot = slotIdx
+    UnitsTab:CreateSlider({
+        Name = "Slot " .. tostring(capturedSlot) .. " Max Units",
+        Range = {0, 6},
+        Increment = 1,
+        Suffix = "Units",
+        CurrentValue = Config.SlotMaxUnits[capturedSlot],
+        Callback = function(Value)
+            local cleanInt = math.clamp(math.floor((tonumber(Value) or 0) + 0.5), 0, 6)
+            Config.SlotMaxUnits[capturedSlot] = cleanInt
+            slotCappedInGame[capturedSlot] = false
+            slotZeroPlaceAttempts[capturedSlot] = 0
+            slotConsecutiveFailsAfterPlace[capturedSlot] = 0
+            allUnitsPlacedLocked = false
+        end
+    })
+end
+
+UnitsTab:CreateButton({
+    Name = "Unlock / Re-Check Placement Now (If You Sold Units)",
+    Callback = function()
+        allUnitsPlacedLocked = false
+        slotCappedInGame = {}
+        slotZeroPlaceAttempts = {}
+        slotConsecutiveFailsAfterPlace = {}
+        updateInGameStatus("Placement unlocked — re-checking slots...")
+    end
 })
 
--- ============================================================================
--- TAB 3: MACRO & FARMING
--- ============================================================================
-local MacroTab = Window:CreateTab("Macro & Farming", 4483362458)
+UnitsTab:CreateSection("2. Adaptive Path Placement, Marker Size & Upgrade Settings")
 
-MacroTab:CreateSection("1. Play Macro & Auto-Farm")
-
-MacroStatusLabel = MacroTab:CreateLabel("Status: Ready")
-
-PlayMacroToggleRef = MacroTab:CreateToggle({
-    Name = "▶ Play Macro (Start / Stop In-Game Farm)",
-    CurrentValue = Config.MacroEnabled,
-    Flag = "MacroEnabled",
+UnitsTab:CreateSlider({
+    Name = "Path Placement Distance (%)",
+    Range = {0, 100},
+    Increment = 1,
+    Suffix = "% of Path",
+    CurrentValue = Config.PathPercent,
     Callback = function(Value)
-        Config.MacroEnabled = Value
-        if Value then
-            if isRecording then
-                isRecording = false
-                lastRecordedDurationSec = os.clock() - recordStartTime
-                updateRecordIndicator()
-                if RecordMacroToggleRef then
-                    pcall(function() RecordMacroToggleRef:Set(false) end)
-                end
-            end
-            PlaybackStepIndex = 1
-            PlaybackStartTime = 0
-            resetSmartPlacementTracking()
-            cachedMapWaypoints = nil
-            MatchStartTime = os.clock()
-            updateMacroStatus("Playing (" .. Config.MacroMode .. ")")
-        else
-            destroyPathMarker()
-            updateMacroStatus("Stopped")
+        local cleanPct = math.clamp(math.floor((tonumber(Value) or 20) + 0.5), 0, 100)
+        Config.PathPercent = cleanPct
+        activePathPercent = cleanPct
+        crowdedStepAttempts = 0
+        rejectedPocketCoords = {}
+        if not Config.Paused and cachedMapWaypoints then
+            local pt = getExactPointAtPathPercent(cachedMapWaypoints, activePathPercent)
+            if pt then updateSmartPathMarker(pt) end
         end
     end
 })
 
-MacroTab:CreateDropdown({
-    Name = "Playback Mode",
-    Options = {"Smart Path %", "Auto (JSON -> Path)", "Recorded JSON"},
-    CurrentOption = {Config.MacroMode},
-    MultipleOptions = false,
-    Flag = "MacroMode",
-    Callback = function(Options)
-        Config.MacroMode = Options[1]
+UnitsTab:CreateSlider({
+    Name = "3D Live Marker Size (Studs)",
+    Range = {2, 40},
+    Increment = 1,
+    Suffix = "Studs",
+    CurrentValue = Config.MarkerSize,
+    Callback = function(Value)
+        Config.MarkerSize = math.clamp(math.floor((tonumber(Value) or 10) + 0.5), 2, 40)
+        updateSmartPathMarker(LastMarkerPosition)
     end
 })
 
-MacroTab:CreateToggle({
-    Name = "Auto-Replay on Match End",
-    CurrentValue = Config.AutoReplay,
-    Flag = "AutoReplay",
-    Callback = function(Value) Config.AutoReplay = Value end
+UnitsTab:CreateSlider({
+    Name = "Crowded / Obstacle Subtract Step (%)",
+    Range = {1, 25},
+    Increment = 1,
+    Suffix = "%",
+    CurrentValue = Config.PathFallbackStep,
+    Callback = function(Value)
+        Config.PathFallbackStep = math.clamp(math.floor((tonumber(Value) or 5) + 0.5), 1, 25)
+    end
 })
 
-MacroTab:CreateSection("2. Record Macro & Files")
+UnitsTab:CreateSlider({
+    Name = "Max Upgrade Wave",
+    Range = {1, 100},
+    Increment = 1,
+    Suffix = "Wave",
+    CurrentValue = Config.MaxUpgradeWave,
+    Callback = function(Value)
+        Config.MaxUpgradeWave = math.clamp(math.floor((tonumber(Value) or 15) + 0.5), 1, 100)
+    end
+})
 
-RecordIndicatorLabel = MacroTab:CreateLabel("🔴 RECORDING: OFF  |  Last Length: 00:00 (0.00 min)  |  Saved Steps: 0")
+UnitsTab:CreateToggle({
+    Name = "Show Live 3D Marker at Path %",
+    CurrentValue = Config.ShowPathMarker,
+    Flag = "ShowPathMarker",
+    Callback = function(Value)
+        Config.ShowPathMarker = Value
+        if Value then
+            updateSmartPathMarker(LastMarkerPosition)
+        else
+            destroyPathMarker()
+        end
+    end
+})
 
-RecordMacroToggleRef = MacroTab:CreateToggle({
+UnitsTab:CreateSection("3. Optional Macro Recorder (JSON)")
+
+UnitsTab:CreateDropdown({
+    Name = "In-Game Placement Mode",
+    Options = {"Smart Path %", "Auto (JSON -> Path)", "Recorded JSON"},
+    CurrentOption = {Config.PlacementMode},
+    MultipleOptions = false,
+    Flag = "PlacementMode",
+    Callback = function(Options)
+        Config.PlacementMode = Options[1]
+    end
+})
+
+RecordIndicatorLabel = UnitsTab:CreateLabel("🔴 RECORDING: OFF  |  Last Length: 00:00 (0.00 min)  |  Saved Steps: 0")
+
+UnitsTab:CreateToggle({
     Name = "Record Macro (Green = Recording / Red = Off)",
     CurrentValue = false,
     Callback = function(Value)
         isRecording = Value
         if isRecording then
-            if Config.MacroEnabled then
-                Config.MacroEnabled = false
-                if PlayMacroToggleRef then
-                    pcall(function() PlayMacroToggleRef:Set(false) end)
-                end
-            end
             RecordedActions = {}
             recordStartTime = os.clock()
             lastRecordedDurationSec = 0
             updateRecordIndicator()
-            updateMacroStatus("Recording live placements & upgrades...")
+            updateInGameStatus("Recording live placements & upgrades...")
         else
             lastRecordedDurationSec = os.clock() - recordStartTime
             updateRecordIndicator()
-            updateMacroStatus(string.format("Recorded %d steps (%s)", #RecordedActions, formatMinutesAndSeconds(lastRecordedDurationSec)))
+            updateInGameStatus(string.format("Recorded %d steps (%s)", #RecordedActions, formatMinutesAndSeconds(lastRecordedDurationSec)))
         end
     end
 })
 
-MacroTab:CreateInput({
+UnitsTab:CreateInput({
     Name = "Macro File Name",
     CurrentValue = Config.SelectedMacroName,
     PlaceholderText = "e.g. summer_hunt_macro",
     RemoveTextAfterFocusLost = false,
     Flag = "SelectedMacroName",
-    Callback = function(Text) Config.SelectedMacroName = Text end
+    Callback = function(Text)
+        Config.SelectedMacroName = Text
+    end
 })
 
 local MacroFileDropdown
-MacroFileDropdown = MacroTab:CreateDropdown({
+MacroFileDropdown = UnitsTab:CreateDropdown({
     Name = "Saved Macros",
     Options = getSavedMacroFiles(),
     CurrentOption = {Config.SelectedMacroName},
@@ -2604,7 +2712,7 @@ MacroFileDropdown = MacroTab:CreateDropdown({
     end
 })
 
-MacroTab:CreateButton({
+UnitsTab:CreateButton({
     Name = "Save Recorded Macro",
     Callback = function()
         if saveMacroToJSON(Config.SelectedMacroName) then
@@ -2613,114 +2721,82 @@ MacroTab:CreateButton({
     end
 })
 
-MacroTab:CreateSection("3. Per-Slot Unit Limits (Slots 1–6 | 0 = Skip Slot)")
+-- TAB 3: DISCORD & SESSION CONTROLS
+local SystemTab = Window:CreateTab("Discord & System", 4483362458)
 
-for slotIdx = 1, 6 do
-    MacroTab:CreateSlider({
-        Name = "Slot " .. tostring(slotIdx) .. " Max Units",
-        Range = {0, 6},
-        Increment = 1,
-        Suffix = "Units",
-        CurrentValue = Config.SlotMaxUnits[slotIdx],
-        Flag = "Slot" .. tostring(slotIdx) .. "Max",
-        Callback = function(Value)
-            Config.SlotMaxUnits[slotIdx] = Value
-            slotCappedInGame[slotIdx] = false
-        end
-    })
-end
+SystemTab:CreateSection("Discord Webhook Alerts")
+WebhookStatusLabel = SystemTab:CreateLabel("Webhook Status: Idle")
 
-MacroTab:CreateSection("4. Smart Path Auto-Place & Upgrade")
-
-MacroTab:CreateSlider({
-    Name = "Path Placement Distance (%)",
-    Range = {0, 100},
-    Increment = 1,
-    Suffix = "% of Path",
-    CurrentValue = Config.PathPercent,
-    Flag = "PathPercent",
+SystemTab:CreateToggle({
+    Name = "Enable Discord Webhook Alerts",
+    CurrentValue = Config.WebhookEnabled,
+    Flag = "WebhookEnabled",
     Callback = function(Value)
-        Config.PathPercent = Value
-        if Config.MacroEnabled and cachedMapWaypoints then
-            local pt = getExactPointAtPathPercent(cachedMapWaypoints, Value)
-            if pt then updateSmartPathMarker(pt) end
-        end
+        Config.WebhookEnabled = Value
     end
 })
 
-MacroTab:CreateToggle({
-    Name = "Show Live 3D Marker at Path %",
-    CurrentValue = Config.ShowPathMarker,
-    Flag = "ShowPathMarker",
-    Callback = function(Value)
-        Config.ShowPathMarker = Value
-        if not Value then destroyPathMarker() end
+SystemTab:CreateInput({
+    Name = "Discord Webhook URL",
+    CurrentValue = Config.WebhookURL,
+    PlaceholderText = "https://discord.com/api/webhooks/...",
+    RemoveTextAfterFocusLost = false,
+    Flag = "WebhookURL",
+    Callback = function(Text)
+        Config.WebhookURL = Text
     end
 })
 
-MacroTab:CreateToggle({
-    Name = "Auto-Place Units",
-    CurrentValue = Config.AutoPlace,
-    Flag = "AutoPlace",
-    Callback = function(Value) Config.AutoPlace = Value end
+SystemTab:CreateInput({
+    Name = "Discord User ID (Optional Captcha Failure Ping)",
+    CurrentValue = Config.PingUserID,
+    PlaceholderText = "e.g. 123456789012345678",
+    RemoveTextAfterFocusLost = false,
+    Flag = "PingUserID",
+    Callback = function(Text)
+        Config.PingUserID = Text
+    end
 })
 
-MacroTab:CreateToggle({
-    Name = "Auto-Upgrade Units",
-    CurrentValue = Config.AutoUpgrade,
-    Flag = "AutoUpgrade",
-    Callback = function(Value) Config.AutoUpgrade = Value end
+SystemTab:CreateButton({
+    Name = "Send Test Webhook Message",
+    Callback = function()
+        sendDiscordWebhook(
+            "Anime Adventures — Test Alert",
+            "Your Discord Webhook is connected and working properly.",
+            5793266,
+            {
+                { name = "Active AFK Mode", value = Config.ActiveFarmMode, inline = true }
+            }
+        )
+    end
 })
 
-MacroTab:CreateToggle({
-    Name = "Smart Cliff Search (Air / Ranged Units)",
-    CurrentValue = Config.SmartCliffSearch,
-    Flag = "SmartCliffSearch",
-    Callback = function(Value) Config.SmartCliffSearch = Value end
-})
+SystemTab:CreateSection("Captcha, Session & Emergency Controls")
 
-MacroTab:CreateSlider({
-    Name = "Max Upgrade Wave",
-    Range = {1, 100},
-    Increment = 1,
-    Suffix = "Wave",
-    CurrentValue = Config.MaxUpgradeWave,
-    Flag = "MaxUpgradeWave",
-    Callback = function(Value) Config.MaxUpgradeWave = Value end
-})
-
--- TAB 4: SECURITY & CAPTCHA
-local SecurityTab = Window:CreateTab("Security & Captcha", 4483362458)
-SecurityTab:CreateSection("Numeric Captcha Solver")
-CaptchaStatusLabel = SecurityTab:CreateLabel("Captcha Status: Idle / Monitoring")
-
-SecurityTab:CreateToggle({
-    Name = "Enable Auto-Captcha Solver",
+SystemTab:CreateToggle({
+    Name = "Auto-Solve Matchmaking Captcha",
     CurrentValue = Config.AutoCaptcha,
     Flag = "AutoCaptcha",
-    Callback = function(Value) Config.AutoCaptcha = Value end
+    Callback = function(Value)
+        Config.AutoCaptcha = Value
+    end
 })
 
-SecurityTab:CreateSlider({
+SystemTab:CreateSlider({
     Name = "Captcha Solve Delay",
     Range = {0.3, 2.5},
     Increment = 0.1,
     Suffix = "sec",
     CurrentValue = Config.CaptchaDelay,
     Flag = "CaptchaDelay",
-    Callback = function(Value) Config.CaptchaDelay = Value end
+    Callback = function(Value)
+        Config.CaptchaDelay = Value
+    end
 })
 
-SecurityTab:CreateSection("Session, Anti-Duplicate & Emergency Controls")
-SecurityTab:CreateToggle({
-    Name = "Anti-AFK Kick Prevention",
-    CurrentValue = Config.AntiAFK,
-    Flag = "AntiAFK",
-    Callback = function(Value) Config.AntiAFK = Value end
-})
-
-SecurityTab:CreateToggle({
-    Name = "Auto-Reload Hub After Teleport (Lobby <-> Stage)",
+SystemTab:CreateToggle({
+    Name = "Auto-Reload Hub After Teleport",
     CurrentValue = Config.AutoExecuteOnTeleport,
     Flag = "AutoExecuteOnTeleport",
     Callback = function(Value)
@@ -2729,7 +2805,7 @@ SecurityTab:CreateToggle({
     end
 })
 
-SecurityTab:CreateToggle({
+SystemTab:CreateToggle({
     Name = "Kill / Unload Script Now (Stop Loops & Close UI)",
     CurrentValue = false,
     Callback = function(Value)
@@ -2739,7 +2815,7 @@ SecurityTab:CreateToggle({
     end
 })
 
-SecurityTab:CreateToggle({
+SystemTab:CreateToggle({
     Name = "Force Hard Client Crash (Closes Roblox Immediately)",
     CurrentValue = false,
     Callback = function(Value)
@@ -2749,7 +2825,7 @@ SecurityTab:CreateToggle({
     end
 })
 
-SecurityTab:CreateButton({
+SystemTab:CreateButton({
     Name = "Restart / Re-Execute Cleanly from GitHub",
     Callback = function()
         killAndUnloadScript()
@@ -2758,80 +2834,22 @@ SecurityTab:CreateButton({
     end
 })
 
--- TAB 5: DISCORD WEBHOOK
-local WebhookTab = Window:CreateTab("Discord Webhook", 4483362458)
-WebhookTab:CreateSection("Connection & Alerts")
-WebhookStatusLabel = WebhookTab:CreateLabel("Webhook Status: Idle")
-
-WebhookTab:CreateToggle({
-    Name = "Enable Discord Webhook Alerts",
-    CurrentValue = Config.WebhookEnabled,
-    Flag = "WebhookEnabled",
-    Callback = function(Value) Config.WebhookEnabled = Value end
-})
-
-WebhookTab:CreateInput({
-    Name = "Discord Webhook URL",
-    CurrentValue = Config.WebhookURL,
-    PlaceholderText = "https://discord.com/api/webhooks/...",
-    RemoveTextAfterFocusLost = false,
-    Flag = "WebhookURL",
-    Callback = function(Text) Config.WebhookURL = Text end
-})
-
-WebhookTab:CreateInput({
-    Name = "Discord User ID (Optional Failure Ping)",
-    CurrentValue = Config.PingUserID,
-    PlaceholderText = "e.g. 123456789012345678",
-    RemoveTextAfterFocusLost = false,
-    Flag = "PingUserID",
-    Callback = function(Text) Config.PingUserID = Text end
-})
-
-WebhookTab:CreateSection("Event Triggers")
-WebhookTab:CreateToggle({
-    Name = "Send Match Completion & Rewards",
-    CurrentValue = Config.NotifyMatchEnd,
-    Flag = "NotifyMatchEnd",
-    Callback = function(Value) Config.NotifyMatchEnd = Value end
-})
-
-WebhookTab:CreateToggle({
-    Name = "Send Captcha Solve & Failure Alerts",
-    CurrentValue = Config.NotifyCaptcha,
-    Flag = "NotifyCaptcha",
-    Callback = function(Value) Config.NotifyCaptcha = Value end
-})
-
-WebhookTab:CreateButton({
-    Name = "Send Test Webhook Message",
-    Callback = function()
-        sendDiscordWebhook(
-            "Anime Adventures — Test Alert",
-            "Your Discord Webhook is connected and working properly.",
-            5793266,
-            {
-                { name = "Selected Event", value = Config.SummerEnabled and "Summer Event (" .. Config.SummerQueueMode .. ")" or "Lobby / Manual", inline = true }
-            }
-        )
-    end
-})
-
 -- ============================================================================
--- 8. START BACKGROUND WORKERS & LOAD SAVED CONFIG
+-- 8. START ALL FULL-AUTO WORKERS IMMEDIATELY
 -- ============================================================================
 registerTeleportAutoReload()
 task.spawn(initCaptchaWatcher)
 task.spawn(initMacroRecorderHook)
-task.spawn(runLobbyLoop)
-task.spawn(runEventsLoop)
+task.spawn(runAutoLobbyLoop)
 task.spawn(runMatchLoop)
 
 Rayfield:LoadConfiguration()
+Config.Paused = false
+activePathPercent = Config.PathPercent
 loadMacroFromJSON(Config.SelectedMacroName)
 
-task.delay(1.0, function()
-    if isInstanceAlive() and Config.SummerEnabled and isInLobby() then
+task.delay(0.8, function()
+    if isInstanceAlive() and not Config.Paused and Config.ActiveFarmMode == "Summer Event" and isInLobby() then
         executeSummerEventStep(true)
     end
 end)
