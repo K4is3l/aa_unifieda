@@ -1,10 +1,10 @@
 -- ============================================================================
--- ANIME ADVENTURES: UNIFIED RAYFIELD HUB (v2.8)
--- Fixes in v2.8:
---   • Fixed isInLobby() for Update 21+ sub-place PlaceIds: detects spin/summon
---     lobby via enel_ship / _summereventp / _LOBBIES while strictly excluding
---     base-defense stages (_UNITS / Waves UI)
---   • Sustained Heartbeat CFrame + TouchInterest on enel_ship._summereventp
+-- ANIME ADVENTURES: UNIFIED RAYFIELD HUB (v2.9)
+-- Fixes in v2.9:
+--   • Removed workspace._UNITS from blocking isInLobby() (main lobby also has
+--     _UNITS for equipped/showcase units)
+--   • isInLobby() now returns true whenever enel_ship, _summereventp, or
+--     _LOBBIES exists in workspace, and false in defense maps where they don't
 -- ============================================================================
 
 local env = (getgenv and getgenv()) or _G
@@ -25,7 +25,6 @@ local CoreGui = game:GetService("CoreGui")
 local LocalPlayer = Players.LocalPlayer
 local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
 
-local ROOT_UNIVERSE_ID = 8304191830
 local SUMMER_POD_FALLBACK_POS = Vector3.new(23016.24, 1024.72, -108423.27)
 local MACRO_FOLDER = "AA_Unified_Hub/Macros"
 local GITHUB_RAW_URL = "https://raw.githubusercontent.com/K4is3l/aa_unifieda/refs/heads/main/AA_Unified.lua"
@@ -293,29 +292,17 @@ local function sendDiscordWebhook(title, description, colorDecimal, fields, ping
 end
 
 -- ============================================================================
--- 3. INPUT, SPIN LOBBY VS. DEFENSE STAGE DETECTION & GUI HELPERS
+-- 3. INPUT, MAIN LOBBY VS. DEFENSE STAGE DETECTION & GUI HELPERS
 -- ============================================================================
 local function isInLobby()
-    -- 1. If base-defense stage objects exist, we are NEVER in the spin/summon lobby
-    if workspace:FindFirstChild("_UNITS") or workspace:FindFirstChild("Units") then
-        return false
-    end
-    local wavesObj = PlayerGui:FindFirstChild("Waves", true)
-    if wavesObj and wavesObj:IsA("GuiObject") and wavesObj.Visible then
-        return false
-    end
-
-    -- 2. Positive spin/summon lobby landmarks (works regardless of sub-place PlaceId)
+    -- Main Spin/Summon Lobby landmarks (none of these exist inside defense maps)
     if workspace:FindFirstChild("enel_ship")
         or workspace:FindFirstChild("_summereventp", true)
         or workspace:FindFirstChild("_LOBBIES")
-        or workspace:FindFirstChild("Lobbies")
-        or PlayerGui:FindFirstChild("LeftUI_test") then
+        or workspace:FindFirstChild("Lobbies") then
         return true
     end
-
-    -- 3. Fallback if still streaming in on root PlaceId
-    return (game.PlaceId == ROOT_UNIVERSE_ID)
+    return false
 end
 
 local function isInActiveMatch()
@@ -774,7 +761,7 @@ end
 
 local function teleportToSummerPortalNow()
     if not isInLobby() then
-        updateEventStatus("In Defense Match — Lobby TP paused")
+        updateEventStatus("In Defense Stage — Lobby TP paused")
         return false
     end
 
@@ -1631,9 +1618,9 @@ local Rayfield = loadstring(game:HttpGet("https://sirius.menu/rayfield"))()
 if not isInstanceAlive() then return end
 
 local Window = Rayfield:CreateWindow({
-    Name = "Anime Adventures | Unified Hub (v2.8)",
-    LoadingTitle = "Anime Adventures Suite v2.8",
-    LoadingSubtitle = "Update 21+ Sub-Place Lobby Fix • Sustained Pod TP • Crash Toggle",
+    Name = "Anime Adventures | Unified Hub (v2.9)",
+    LoadingTitle = "Anime Adventures Suite v2.9",
+    LoadingSubtitle = "Main Lobby enel_ship Lock • Sustained Pod TP • Crash Toggle",
     ConfigurationSaving = {
         Enabled = true,
         FolderName = "AA_Unified_Hub",
@@ -1662,10 +1649,10 @@ EventsTab:CreateToggle({
             Config.AutoInventoryPortal = false
             Config.LobbyEnabled = false
             if isInLobby() then
-                updateEventStatus("Spin Lobby detected — TP'ing to enel_ship._summereventp...")
+                updateEventStatus("Main Lobby detected — TP'ing to enel_ship._summereventp...")
                 task.spawn(executeSummerEventStep, true)
             else
-                updateEventStatus("In Defense Stage — Lobby TP disabled")
+                updateEventStatus("In Defense Stage — Lobby TP paused")
             end
         else
             updateEventStatus("Summer Event Stopped")
