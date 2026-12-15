@@ -1,13 +1,11 @@
 -- ============================================================================
--- ANIME ADVENTURES: UNIFIED RAYFIELD HUB (v3.4)
--- Fixes in v3.4:
---   • Single-Pocket Tight Clustering: Packs all units into ONE compact area
---     right beside your chosen Path % (e.g. 20%), sorted closest-first
---   • Strict All-Map Path Discovery: Uses consecutive numbered path nodes
---     (1, 2, 3...) + live enemy movement trail (removes bad invisible-part scan)
---   • Out-of-Bounds & Roof Guard: Locks raycasts to road elevation (roadY ± 3)
---     and verifies unobstructed line-of-sight to the road before placing
---   • Live 3D Path Marker: Shows a visual indicator at your chosen Path %
+-- ANIME ADVENTURES: UNIFIED RAYFIELD HUB (v3.6)
+-- Fixes in v3.6:
+--   • Per-Slot Unit Limit List (Slot 1 – Slot 6): Set exact max units per slot
+--     (e.g. Slot 1 = 3, Slot 2 = 1, etc., or 0 to skip a slot)
+--   • Anti-Spam & In-Game Cap Lock: Stops placing immediately once all slots
+--     reach their limits or when the game reports max units placed
+--   • Single-Pocket Tight Clustering at Chosen Path % + Scriptable Camera Click
 -- ============================================================================
 
 local env = (getgenv and getgenv()) or _G
@@ -37,6 +35,7 @@ env.AA_UnifiedHub_InstanceId = InstanceId
 local ScriptAlive = true
 local ActiveConnections = {}
 local RayfieldInstance = nil
+local RayfieldScreenGui = nil
 local PathMarkerPart = nil
 
 local function isInstanceAlive()
@@ -108,8 +107,8 @@ local Config = {
     PathSideOffset = 4.5,
     ShowPathMarker = true,
     SmartCliffSearch = true,
-    CliffSearchRadius = 16,
-    MaxUnitsPerSlot = 3,
+    CliffSearchRadius = 18,
+    SlotMaxUnits = { 3, 1, 3, 3, 1, 1 },
     AutoPlace = true,
     AutoUpgrade = true,
     AutoReplay = true,
@@ -162,6 +161,7 @@ local function killAndUnloadScript()
         end)
         RayfieldInstance = nil
     end
+    RayfieldScreenGui = nil
 
     for _, parentContainer in ipairs({ CoreGui, PlayerGui }) do
         pcall(function()
@@ -353,6 +353,8 @@ local function clickGuiButton(btn)
         end)
     end
     local pos = btn.AbsolutePosition + (btn.AbsoluteSize / 2)
+    VirtualInputManager:SendMouseMoveEvent(pos.X, pos.Y, game)
+    task.wait(0.02)
     VirtualInputManager:SendMouseButtonEvent(pos.X, pos.Y, 0, true, game, 1)
     task.wait(0.05)
     VirtualInputManager:SendMouseButtonEvent(pos.X, pos.Y, 0, false, game, 1)
@@ -1090,7 +1092,7 @@ local function runEventsLoop()
 end
 
 -- ============================================================================
--- 6. MACRO RECORDER (RED/GREEN + MINUTES TIMER) & SINGLE-AREA SMART PATH
+-- 6. MACRO RECORDER (RED/GREEN + MINUTES TIMER) & PER-SLOT SMART PATH
 -- ============================================================================
 local recordStartTime = 0
 local lastRecordedDurationSec = 0
@@ -1099,7 +1101,13 @@ local PlaybackStepIndex = 1
 local PlaybackStartTime = 0
 local MatchStartTime = os.clock()
 local TotalRunsCompleted = 0
+
 local smartPlacedCounts = {}
+local slotHillOverrides = {}
+local slotCappedInGame = {}
+local slotConsecutiveFailsAfterPlace = {}
+local slotLastAttemptTime = {}
+
 local learnedUnitUUIDs = {}
 local cachedMapWaypoints = nil
 local cachedPathSourceLabel = "Scanning..."
@@ -1111,6 +1119,13 @@ local RecordIndicatorLabel = nil
 local MacroStatusLabel = nil
 local PlayMacroToggleRef = nil
 local RecordMacroToggleRef = nil
+
+local function resetSmartPlacementTracking()
+    smartPlacedCounts = {}
+    slotCappedInGame = {}
+    slotConsecutiveFailsAfterPlace = {}
+    slotLastAttemptTime = {}
+end
 
 local function formatMinutesAndSeconds(totalSeconds)
     local secs = math.max(0, math.floor(totalSeconds))
@@ -1196,7 +1211,7 @@ local function loadMacroFromJSON(macroName)
         RecordedActions = {}
         lastRecordedDurationSec = 0
         updateRecordIndicator()
-        updateMacroStatus("Ready (Single-Area Smart Path %)")
+        updateMacroStatus("Ready (Per-Slot Smart Path %)")
         return false
     end
 
@@ -1323,6 +1338,20 @@ local function countMyPlacedUnits()
     return count
 end
 
+local function didGameShowMaxCapAlert()
+    for _, obj in ipairs(PlayerGui:GetDescendants()) do
+        if obj:IsA("TextLabel") and isGuiActuallyVisible(obj) and obj.Text ~= "" then
+            local lower = obj.Text:lower()
+            if (lower:find("max") and (lower:find("unit") or lower:find("place") or lower:find("limit")))
+                or lower:find("placement limit")
+                or lower:find("cannot place more") then
+                return true
+            end
+        end
+    end
+    return false
+end
+
 -- ============================================================================
 -- LIVE ENEMY TRAIL RECORDER (BACKUP FOR CUSTOM/EVENT MAPS WITHOUT NUMBERED NODES)
 -- ============================================================================
@@ -1334,7 +1363,6 @@ local function sampleLiveEnemyPath()
     if not trackedEnemyModel or not trackedEnemyModel.Parent then
         local candidates = enemiesFolder:GetChildren()
         if #candidates > 0 then
-            -- Pick the first enemy that spawned so it traces 0% -> 100% cleanly
             trackedEnemyModel = candidates[1]
         end
     end
@@ -1351,12 +1379,11 @@ local function sampleLiveEnemyPath()
 end
 
 -- ============================================================================
--- STRICT VALIDATED ALL-MAP PATH DISCOVERY (NO RANDOM INVISIBLE PARTS)
+-- STRICT VALIDATED ALL-MAP PATH DISCOVERY
 -- ============================================================================
 local function validateWaypointChain(orderedPoints, playerPos)
     if not orderedPoints or #orderedPoints < 2 then return false end
 
-    -- Must be within the playable map near the player (never 1000+ studs away outside map)
     if playerPos then
         local minDistToPlayer = math.huge
         for _, pt in ipairs(orderedPoints) do
@@ -1368,7 +1395,6 @@ local function validateWaypointChain(orderedPoints, playerPos)
         end
     end
 
-    -- Consecutive nodes must form a continuous road (no wild 300+ stud jumps across skybox)
     for i = 1, #orderedPoints - 1 do
         local stepDist = (orderedPoints[i + 1] - orderedPoints[i]).Magnitude
         if stepDist > 260 then
@@ -1388,7 +1414,6 @@ local function discoverStrictMapWaypoints()
     if workspace:FindFirstChild("Map") then table.insert(searchRoots, workspace.Map) end
     table.insert(searchRoots, workspace)
 
-    -- 1. Strict Sequential Numbered Waypoints (1, 2, 3...) — native to Anime Adventures maps
     local validChains = {}
     for _, root in ipairs(searchRoots) do
         for _, container in ipairs(root:GetDescendants()) do
@@ -1410,7 +1435,6 @@ local function discoverStrictMapWaypoints()
                     end
                 end
 
-                -- Require sequential 1, 2, 3... with at least 3 consecutive points
                 if maxIdx >= 3 and numbered[1] and numbered[2] and numbered[3] then
                     local chain = {}
                     for i = 1, maxIdx do
@@ -1434,12 +1458,10 @@ local function discoverStrictMapWaypoints()
         return validChains[1], "Map Nodes (" .. #validChains[1] .. " pts)"
     end
 
-    -- 2. Live Enemy Trail (for custom/event maps without numbered nodes)
     if #liveEnemyTrail >= 3 and validateWaypointChain(liveEnemyTrail, playerPos) then
         return liveEnemyTrail, "Live Enemy Path (" .. #liveEnemyTrail .. " pts)"
     end
 
-    -- 3. Validated Spawner -> Base inside _MAP
     local spawnPos, basePos
     local mapRoot = workspace:FindFirstChild("_MAP") or workspace:FindFirstChild("Map") or workspace
     for _, obj in ipairs(mapRoot:GetDescendants()) do
@@ -1552,7 +1574,6 @@ local function hasClearLineToRoad(unitGroundPos, roadPoint, rayParams)
     if dir.Magnitude < 0.5 then return true end
 
     local wallHit = workspace:Raycast(fromPos, dir, rayParams)
-    -- If a solid wall blocks the view between the unit and the road, it is outside the map or behind a wall
     if wallHit and wallHit.Instance and wallHit.Instance.CanCollide and not isRoadPartName(wallHit.Instance) then
         return false
     end
@@ -1596,7 +1617,6 @@ end
 local function findBestPocketPositionAtPoint(pointOnPath, forwardDir, isHillUnit)
     local rayParams = buildPlacementRaycastParams()
 
-    -- Find exact road floor elevation right at the chosen % mark
     local roadFloorHit = workspace:Raycast(pointOnPath + Vector3.new(0, 6, 0), Vector3.new(0, -16, 0), rayParams)
     local roadY = roadFloorHit and roadFloorHit.Position.Y or pointOnPath.Y
     local exactRoadAnchor = Vector3.new(pointOnPath.X, roadY, pointOnPath.Z)
@@ -1613,7 +1633,6 @@ local function findBestPocketPositionAtPoint(pointOnPath, forwardDir, isHillUnit
 
     local candidates = {}
 
-    -- 1. If Hill/Cliff unit, search for elevated cliff pads within Config.CliffSearchRadius (16 studs)
     if isHillUnit and Config.SmartCliffSearch then
         for radius = 4, Config.CliffSearchRadius, 3 do
             for angleDeg = 0, 340, 20 do
@@ -1642,8 +1661,6 @@ local function findBestPocketPositionAtPoint(pointOnPath, forwardDir, isHillUnit
         end
     end
 
-    -- 2. Single-Area Ground Pocket right beside the chosen Path % (e.g. 20%)
-    -- Searches tightly within ±10 studs along the road and 3.8..12.5 studs off the road edge
     local sideDistances = { Config.PathSideOffset, Config.PathSideOffset + 2.5, Config.PathSideOffset + 5.0, Config.PathSideOffset + 7.5, 3.8 }
     local alongOffsets = { 0, 2.5, -2.5, 5.0, -5.0, 7.5, -7.5, 10.0, -10.0 }
 
@@ -1651,12 +1668,10 @@ local function findBestPocketPositionAtPoint(pointOnPath, forwardDir, isHillUnit
         for _, sideDist in ipairs(sideDistances) do
             for _, sideSign in ipairs({ 1, -1 }) do
                 local testXZ = exactRoadAnchor + (rightDir * (sideDist * sideSign)) + (flatDir * along)
-                -- Start raycast ONLY 6 studs above roadY so roofs/ceilings/trees are NEVER hit
                 local hit = workspace:Raycast(Vector3.new(testXZ.X, roadY + 6, testXZ.Z), Vector3.new(0, -12, 0), rayParams)
 
                 if hit and hit.Instance and hit.Instance.CanCollide and hit.Normal.Y >= 0.95 then
                     local elevDiff = math.abs(hit.Position.Y - roadY)
-                    -- Must be on the playable ground next to the road (within ±2.8 studs of road height)
                     if elevDiff <= 2.8 and not isRoadPartName(hit.Instance) then
                         if not isPositionOccupiedByUnit(hit.Position, 3.1) then
                             if hasClearLineToRoad(hit.Position, exactRoadAnchor, rayParams) then
@@ -1674,7 +1689,6 @@ local function findBestPocketPositionAtPoint(pointOnPath, forwardDir, isHillUnit
     end
 
     if #candidates > 0 then
-        -- Sort closest-first so EVERY unit clusters tightly in ONE pocket right at the chosen %
         table.sort(candidates, function(a, b) return a.dist < b.dist end)
         return CFrame.new(candidates[1].pos), false
     end
@@ -1699,62 +1713,87 @@ local function detectUnitPlacementType(slotContainer)
     return false
 end
 
-local function isValidUUIDString(str)
+local function isStrictGUID(str)
     if type(str) ~= "string" then return false end
-    if str:match("^%x%x%x%x%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%x%x%x%x%x%x%x%x$") then
-        return true
-    end
-    if str:match("^[%w_%-]+$") and #str >= 12 and not str:find("Frame") and not str:find("Button") and not str:find("Image") and not str:find("Label") then
-        return true
-    end
-    return false
+    local clean = str:gsub("[{}]", "")
+    return clean:match("^%x%x%x%x%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%x%x%x%x%x%x%x%x$") ~= nil
 end
 
 local function getEquippedUnitsInfo()
     local units, seen = {}, {}
 
     for _, uuid in ipairs(learnedUnitUUIDs) do
-        if not seen[uuid] then
+        if not seen[uuid] and #units < 6 then
             seen[uuid] = true
-            table.insert(units, { uuid = uuid, slotIndex = #units + 1, isHill = false })
+            local idx = #units + 1
+            table.insert(units, { uuid = uuid, slotIndex = idx, isHill = (slotHillOverrides[idx] == true) })
         end
     end
 
-    local hotbarRoots = {}
-    for _, name in ipairs({ "Units", "Loadout", "Hotbar", "BottomUI", "MainUI", "HUD" }) do
-        local found = PlayerGui:FindFirstChild(name, true)
-        if found then table.insert(hotbarRoots, found) end
-    end
-    if #hotbarRoots == 0 then table.insert(hotbarRoots, PlayerGui) end
+    if #units == 0 then
+        local foundEntries = {}
+        for _, root in ipairs({ PlayerGui, LocalPlayer }) do
+            for _, obj in ipairs(root:GetDescendants()) do
+                if obj.GetAttributes then
+                    for attrKey, attrVal in pairs(obj:GetAttributes()) do
+                        local s = tostring(attrVal)
+                        local keyLower = tostring(attrKey):lower()
+                        if isStrictGUID(s) or ((keyLower == "uuid" or keyLower == "unit_uuid" or keyLower == "unituuid") and #s >= 8) then
+                            if not seen[s] then
+                                seen[s] = true
+                                local gui = obj:IsA("GuiObject") and obj or obj:FindFirstAncestorWhichIsA("GuiObject")
+                                local posX = gui and gui.AbsolutePosition.X or (#foundEntries * 100)
+                                table.insert(foundEntries, {
+                                    uuid = s,
+                                    isHill = detectUnitPlacementType(gui),
+                                    posX = posX
+                                })
+                            end
+                        end
+                    end
+                end
 
-    for _, root in ipairs(hotbarRoots) do
-        for _, obj in ipairs(root:GetDescendants()) do
-            if obj.GetAttributes then
-                for _, attrVal in pairs(obj:GetAttributes()) do
-                    local s = tostring(attrVal)
-                    if isValidUUIDString(s) and not seen[s] then
-                        seen[s] = true
-                        local slotFrame = obj:IsA("GuiObject") and obj or obj:FindFirstAncestorWhichIsA("GuiObject")
-                        table.insert(units, { uuid = s, slotIndex = #units + 1, isHill = detectUnitPlacementType(slotFrame) })
+                if obj:IsA("StringValue") then
+                    local val = tostring(obj.Value)
+                    local nameLower = obj.Name:lower()
+                    if isStrictGUID(val) or ((nameLower == "uuid" or nameLower == "unit_uuid" or nameLower == "unituuid") and #val >= 8) then
+                        if not seen[val] then
+                            seen[val] = true
+                            local gui = obj:FindFirstAncestorWhichIsA("GuiObject")
+                            local posX = gui and gui.AbsolutePosition.X or (#foundEntries * 100)
+                            table.insert(foundEntries, {
+                                uuid = val,
+                                isHill = detectUnitPlacementType(gui),
+                                posX = posX
+                            })
+                        end
                     end
                 end
             end
+        end
 
-            if obj:IsA("StringValue") or obj:IsA("ObjectValue") then
-                local val = tostring(obj.Value)
-                if isValidUUIDString(val) and not seen[val] then
-                    seen[val] = true
-                    local slotFrame = obj:FindFirstAncestorWhichIsA("GuiObject")
-                    table.insert(units, { uuid = val, slotIndex = #units + 1, isHill = detectUnitPlacementType(slotFrame) })
+        if #foundEntries > 0 then
+            table.sort(foundEntries, function(a, b) return a.posX < b.posX end)
+            for idx, entry in ipairs(foundEntries) do
+                if idx <= 6 then
+                    table.insert(units, {
+                        uuid = entry.uuid,
+                        slotIndex = idx,
+                        isHill = entry.isHill or (slotHillOverrides[idx] == true)
+                    })
                 end
             end
         end
-        if #units >= 6 then break end
     end
 
     if #units == 0 then
         for slotNum = 1, 6 do
-            table.insert(units, { uuid = "SLOT_" .. tostring(slotNum), slotIndex = slotNum, isHill = false, useHotbarKey = true })
+            table.insert(units, {
+                uuid = "SLOT_" .. tostring(slotNum),
+                slotIndex = slotNum,
+                isHill = (slotHillOverrides[slotNum] == true),
+                useHotbarKey = true
+            })
         end
     end
 
@@ -1770,20 +1809,45 @@ local function placeViaHotbarKeyAndClick(slotIndex, worldPos)
     local cam = workspace.CurrentCamera
     if not key or not cam then return false end
 
-    -- Look straight down from 18 studs above the exact verified ground spot so camera never hits walls
-    cam.CFrame = CFrame.lookAt(worldPos + Vector3.new(0, 18, 2), worldPos)
-    task.wait(0.08)
-    local screenPt = cam:WorldToViewportPoint(worldPos)
+    local prevCamType = cam.CameraType
+    local prevCamCFrame = cam.CFrame
+    local wasGuiEnabled = RayfieldScreenGui and RayfieldScreenGui.Enabled
 
-    VirtualInputManager:SendKeyEvent(true, key, false, game)
-    task.wait(0.05)
-    VirtualInputManager:SendKeyEvent(false, key, false, game)
-    task.wait(0.10)
+    pcall(function()
+        if RayfieldScreenGui then
+            RayfieldScreenGui.Enabled = false
+        end
 
-    VirtualInputManager:SendMouseButtonEvent(screenPt.X, screenPt.Y, 0, true, game, 1)
-    task.wait(0.05)
-    VirtualInputManager:SendMouseButtonEvent(screenPt.X, screenPt.Y, 0, false, game, 1)
-    task.wait(0.12)
+        cam.CameraType = Enum.CameraType.Scriptable
+        cam.CFrame = CFrame.lookAt(worldPos + Vector3.new(0, 18, 0.5), worldPos)
+        RunService.RenderStepped:Wait()
+
+        local screenPt = cam:WorldToViewportPoint(worldPos)
+
+        VirtualInputManager:SendKeyEvent(true, key, false, game)
+        task.wait(0.04)
+        VirtualInputManager:SendKeyEvent(false, key, false, game)
+        task.wait(0.06)
+
+        VirtualInputManager:SendMouseMoveEvent(screenPt.X - 2, screenPt.Y - 2, game)
+        RunService.RenderStepped:Wait()
+        VirtualInputManager:SendMouseMoveEvent(screenPt.X, screenPt.Y, game)
+        RunService.RenderStepped:Wait()
+
+        VirtualInputManager:SendMouseButtonEvent(screenPt.X, screenPt.Y, 0, true, game, 1)
+        task.wait(0.05)
+        VirtualInputManager:SendMouseButtonEvent(screenPt.X, screenPt.Y, 0, false, game, 1)
+        task.wait(0.08)
+    end)
+
+    pcall(function()
+        cam.CameraType = prevCamType
+        cam.CFrame = prevCamCFrame
+        if RayfieldScreenGui and wasGuiEnabled ~= nil then
+            RayfieldScreenGui.Enabled = wasGuiEnabled
+        end
+    end)
+
     return true
 end
 
@@ -1922,6 +1986,30 @@ local function runRecordedPlayback()
     end
 end
 
+local function areAllSlotsFinished(equippedUnits)
+    for _, unitInfo in ipairs(equippedUnits) do
+        local slotIdx = unitInfo.slotIndex
+        local targetMax = Config.SlotMaxUnits[slotIdx] or 0
+        local placed = smartPlacedCounts[slotIdx] or 0
+        if targetMax > 0 and placed < targetMax and not slotCappedInGame[slotIdx] then
+            return false
+        end
+    end
+    return true
+end
+
+local function getTotalPlacedAndTarget(equippedUnits)
+    local totalPlaced, totalTarget = 0, 0
+    for _, unitInfo in ipairs(equippedUnits) do
+        local slotIdx = unitInfo.slotIndex
+        local targetMax = Config.SlotMaxUnits[slotIdx] or 0
+        local placed = smartPlacedCounts[slotIdx] or 0
+        totalPlaced += placed
+        totalTarget += (slotCappedInGame[slotIdx] and placed or targetMax)
+    end
+    return totalPlaced, totalTarget
+end
+
 local function runSmartPathPlacement()
     if not isInstanceAlive() then return end
     local c2s = getEndpoints()
@@ -1939,46 +2027,83 @@ local function runSmartPathPlacement()
     local pointOnPath, forwardDir = getExactPointAtPathPercent(waypoints, Config.PathPercent)
     if not pointOnPath then return end
 
+    local equippedUnits = getEquippedUnitsInfo()
+
     if Config.AutoPlace then
-        local spawnRemote = c2s:FindFirstChild("spawn_unit") or c2s:FindFirstChild("request_spawn_unit")
-        local equippedUnits = getEquippedUnitsInfo()
+        if areAllSlotsFinished(equippedUnits) then
+            findBestPocketPositionAtPoint(pointOnPath, forwardDir, false)
+            local totalPlaced, totalTarget = getTotalPlacedAndTarget(equippedUnits)
+            updateMacroStatus(string.format(
+                "All Units Placed (%d/%d) at %d%% — %s",
+                totalPlaced,
+                totalTarget,
+                Config.PathPercent,
+                Config.AutoUpgrade and "Upgrading..." or "Done"
+            ))
+        else
+            local spawnRemote = c2s:FindFirstChild("spawn_unit") or c2s:FindFirstChild("request_spawn_unit")
 
-        for slotIdx, unitInfo in ipairs(equippedUnits) do
-            if not isInstanceAlive() or not Config.MacroEnabled then return end
-            local uuid = unitInfo.uuid
-            smartPlacedCounts[uuid] = smartPlacedCounts[uuid] or 0
+            for _, unitInfo in ipairs(equippedUnits) do
+                if not isInstanceAlive() or not Config.MacroEnabled then return end
+                local slotIdx = unitInfo.slotIndex
+                local targetMax = Config.SlotMaxUnits[slotIdx] or 0
+                smartPlacedCounts[slotIdx] = smartPlacedCounts[slotIdx] or 0
 
-            if smartPlacedCounts[uuid] < Config.MaxUnitsPerSlot then
-                local spawnCFrame, placedOnCliff = findBestPocketPositionAtPoint(
-                    pointOnPath,
-                    forwardDir,
-                    unitInfo.isHill
-                )
+                local lastAttempt = slotLastAttemptTime[slotIdx] or 0
+                local cooldownReady = (os.clock() - lastAttempt) >= 1.5
 
-                if not spawnCFrame then
-                    updateMacroStatus(string.format("No clear off-road ground near %d%% (%s)", Config.PathPercent, pathSource))
-                else
-                    updateMacroStatus(string.format(
-                        "%s | %d%% Pocket — Slot %d (%d/%d)...",
-                        pathSource,
-                        Config.PathPercent,
-                        slotIdx,
-                        smartPlacedCounts[uuid],
-                        Config.MaxUnitsPerSlot
-                    ))
+                if targetMax > 0 and smartPlacedCounts[slotIdx] < targetMax and not slotCappedInGame[slotIdx] and cooldownReady then
+                    slotLastAttemptTime[slotIdx] = os.clock()
 
-                    if invokeSpawnUnitVerified(spawnRemote, unitInfo, spawnCFrame) then
-                        smartPlacedCounts[uuid] += 1
+                    local wantHill = unitInfo.isHill or (slotHillOverrides[slotIdx] == true)
+                    local spawnCFrame, placedOnCliff = findBestPocketPositionAtPoint(
+                        pointOnPath,
+                        forwardDir,
+                        wantHill
+                    )
+
+                    if not spawnCFrame then
+                        updateMacroStatus(string.format("No clear off-road spot near %d%% (%s)", Config.PathPercent, pathSource))
+                    else
                         updateMacroStatus(string.format(
-                            "Clustered at %d%% (%s) — Slot %d (%d/%d) [%s]",
-                            Config.PathPercent,
+                            "%s | %d%% — Placing Slot %d (%d/%d)...",
                             pathSource,
+                            Config.PathPercent,
                             slotIdx,
-                            smartPlacedCounts[uuid],
-                            Config.MaxUnitsPerSlot,
-                            placedOnCliff and "Cliff" or "Ground"
+                            smartPlacedCounts[slotIdx] + 1,
+                            targetMax
                         ))
-                        task.wait(0.25)
+
+                        if invokeSpawnUnitVerified(spawnRemote, unitInfo, spawnCFrame) then
+                            smartPlacedCounts[slotIdx] += 1
+                            slotConsecutiveFailsAfterPlace[slotIdx] = 0
+                            updateMacroStatus(string.format(
+                                "Placed Slot %d (%d/%d) at %d%% [%s]",
+                                slotIdx,
+                                smartPlacedCounts[slotIdx],
+                                targetMax,
+                                Config.PathPercent,
+                                placedOnCliff and "Cliff" or "Ground"
+                            ))
+                            task.wait(0.25)
+                        else
+                            -- Stop spamming if the game indicates this unit already hit its in-game cap
+                            if didGameShowMaxCapAlert() then
+                                slotCappedInGame[slotIdx] = true
+                                updateMacroStatus(string.format("Slot %d hit in-game cap (%d placed) — Locked", slotIdx, smartPlacedCounts[slotIdx]))
+                            else
+                                if Config.SmartCliffSearch then
+                                    slotHillOverrides[slotIdx] = not wantHill
+                                end
+                                if smartPlacedCounts[slotIdx] >= 1 then
+                                    slotConsecutiveFailsAfterPlace[slotIdx] = (slotConsecutiveFailsAfterPlace[slotIdx] or 0) + 1
+                                    if slotConsecutiveFailsAfterPlace[slotIdx] >= 4 then
+                                        slotCappedInGame[slotIdx] = true
+                                        updateMacroStatus(string.format("Slot %d capped at %d unit(s) — Locked", slotIdx, smartPlacedCounts[slotIdx]))
+                                    end
+                                end
+                            end
+                        end
                     end
                 end
             end
@@ -2036,7 +2161,7 @@ local function checkReplayScreen()
                 end
 
                 if Config.AutoReplay then
-                    smartPlacedCounts = {}
+                    resetSmartPlacementTracking()
                     cachedMapWaypoints = nil
                     liveEnemyTrail = {}
                     trackedEnemyModel = nil
@@ -2097,9 +2222,9 @@ local Rayfield = loadstring(game:HttpGet("https://sirius.menu/rayfield"))()
 if not isInstanceAlive() then return end
 
 local Window = Rayfield:CreateWindow({
-    Name = "Anime Adventures | Unified Hub (v3.4)",
-    LoadingTitle = "Anime Adventures Suite v3.4",
-    LoadingSubtitle = "Single-Area Clustered Smart Path • Out-of-Bounds Guard • Auto-Upgrade",
+    Name = "Anime Adventures | Unified Hub (v3.6)",
+    LoadingTitle = "Anime Adventures Suite v3.6",
+    LoadingSubtitle = "Per-Slot Unit Limits • Anti-Spam Guard • Single-Area Smart Path",
     ConfigurationSaving = {
         Enabled = true,
         FolderName = "AA_Unified_Hub",
@@ -2108,6 +2233,18 @@ local Window = Rayfield:CreateWindow({
     KeySystem = false
 })
 RayfieldInstance = Rayfield
+
+for _, container in ipairs({ CoreGui, PlayerGui }) do
+    pcall(function()
+        for _, gui in ipairs(container:GetChildren()) do
+            if gui:IsA("ScreenGui") and gui.Name:lower():find("rayfield") then
+                RayfieldScreenGui = gui
+                break
+            end
+        end
+    end)
+    if RayfieldScreenGui then break end
+end
 
 -- TAB 1: EVENTS (SUMMER EVENT, MISTY VILLAGE, INFINITY MANSION & PORTALS)
 local EventsTab = Window:CreateTab("Events (Summer / 3x)", 4483362458)
@@ -2362,7 +2499,7 @@ LobbyTab:CreateDropdown({
 })
 
 -- ============================================================================
--- TAB 3: MACRO & FARMING (CLEAN 3-SECTION LAYOUT)
+-- TAB 3: MACRO & FARMING
 -- ============================================================================
 local MacroTab = Window:CreateTab("Macro & Farming", 4483362458)
 
@@ -2387,7 +2524,7 @@ PlayMacroToggleRef = MacroTab:CreateToggle({
             end
             PlaybackStepIndex = 1
             PlaybackStartTime = 0
-            smartPlacedCounts = {}
+            resetSmartPlacementTracking()
             cachedMapWaypoints = nil
             MatchStartTime = os.clock()
             updateMacroStatus("Playing (" .. Config.MacroMode .. ")")
@@ -2476,7 +2613,24 @@ MacroTab:CreateButton({
     end
 })
 
-MacroTab:CreateSection("3. Smart Path Auto-Place & Upgrade")
+MacroTab:CreateSection("3. Per-Slot Unit Limits (Slots 1–6 | 0 = Skip Slot)")
+
+for slotIdx = 1, 6 do
+    MacroTab:CreateSlider({
+        Name = "Slot " .. tostring(slotIdx) .. " Max Units",
+        Range = {0, 6},
+        Increment = 1,
+        Suffix = "Units",
+        CurrentValue = Config.SlotMaxUnits[slotIdx],
+        Flag = "Slot" .. tostring(slotIdx) .. "Max",
+        Callback = function(Value)
+            Config.SlotMaxUnits[slotIdx] = Value
+            slotCappedInGame[slotIdx] = false
+        end
+    })
+end
+
+MacroTab:CreateSection("4. Smart Path Auto-Place & Upgrade")
 
 MacroTab:CreateSlider({
     Name = "Path Placement Distance (%)",
@@ -2502,16 +2656,6 @@ MacroTab:CreateToggle({
         Config.ShowPathMarker = Value
         if not Value then destroyPathMarker() end
     end
-})
-
-MacroTab:CreateSlider({
-    Name = "Max Units Per Slot",
-    Range = {1, 6},
-    Increment = 1,
-    Suffix = "Units",
-    CurrentValue = Config.MaxUnitsPerSlot,
-    Flag = "MaxUnitsPerSlot",
-    Callback = function(Value) Config.MaxUnitsPerSlot = Value end
 })
 
 MacroTab:CreateToggle({
