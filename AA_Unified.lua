@@ -1,9 +1,9 @@
 -- ============================================================================
--- ANIME ADVENTURES: UNIFIED RAYFIELD HUB (v2.3)
--- Changes in v2.3:
---   • Automatic Anti-Duplicate Guard (kills previous instance on Delta rejoin / re-exec)
---   • Added "Kill / Unload Script Now" toggle in Security & Captcha tab
---   • Cleanly stops all background loops, disconnects events & destroys Rayfield UI
+-- ANIME ADVENTURES: UNIFIED RAYFIELD HUB (v2.4)
+-- Changes in v2.4:
+--   • Added "Force Hard Client Crash (Closes Roblox Immediately)" toggle in Security & Captcha
+--   • Uses game:Shutdown() + recursive task.spawn memory exhaustion to close frozen clients
+--   • Unflagged toggle so it never auto-triggers on rejoin reload
 -- ============================================================================
 
 local env = (getgenv and getgenv()) or _G
@@ -114,7 +114,7 @@ local Config = {
 
 local isRecording = false
 
--- Master Kill / Cleanup Function
+-- Master Kill / Cleanup Function (Unloads script cleanly without crashing Roblox)
 local function killAndUnloadScript()
     if not ScriptAlive then return end
     ScriptAlive = false
@@ -144,7 +144,6 @@ local function killAndUnloadScript()
         RayfieldInstance = nil
     end
 
-    -- Clean up any leftover Rayfield ScreenGuis in CoreGui / PlayerGui
     for _, parentContainer in ipairs({ CoreGui, PlayerGui }) do
         pcall(function()
             for _, gui in ipairs(parentContainer:GetChildren()) do
@@ -165,6 +164,24 @@ local function killAndUnloadScript()
 end
 
 env.AA_UnifiedHub_Kill = killAndUnloadScript
+
+-- Hard Client Crash Function (Forces Roblox app to terminate so Delta/auto-rejoin relaunches)
+local function forceHardClientCrash()
+    pcall(function()
+        game:Shutdown()
+    end)
+
+    local memSink = {}
+    local function crashThreadBomb()
+        task.spawn(function()
+            while true do
+                table.insert(memSink, string.rep("CRASH", 262144))
+                crashThreadBomb()
+            end
+        end)
+    end
+    crashThreadBomb()
+end
 
 -- ============================================================================
 -- 0. TELEPORT PERSISTENCE
@@ -1534,9 +1551,9 @@ local Rayfield = loadstring(game:HttpGet("https://sirius.menu/rayfield"))()
 if not isInstanceAlive() then return end
 
 local Window = Rayfield:CreateWindow({
-    Name = "Anime Adventures | Unified Hub (v2.3)",
-    LoadingTitle = "Anime Adventures Suite v2.3",
-    LoadingSubtitle = "Anti-Duplicate Guard (Delta Rejoin Safe) • Kill / Unload Toggle",
+    Name = "Anime Adventures | Unified Hub (v2.4)",
+    LoadingTitle = "Anime Adventures Suite v2.4",
+    LoadingSubtitle = "Anti-Duplicate Guard • Clean Kill Toggle • Hard Client Crash Toggle",
     ConfigurationSaving = {
         Enabled = true,
         FolderName = "AA_Unified_Hub",
@@ -1970,7 +1987,7 @@ SecurityTab:CreateSlider({
     Callback = function(Value) Config.CaptchaDelay = Value end
 })
 
-SecurityTab:CreateSection("Session, Anti-Duplicate & Kill Switch")
+SecurityTab:CreateSection("Session, Anti-Duplicate & Emergency Controls")
 SecurityTab:CreateToggle({
     Name = "Anti-AFK Kick Prevention",
     CurrentValue = Config.AntiAFK,
@@ -1989,11 +2006,21 @@ SecurityTab:CreateToggle({
 })
 
 SecurityTab:CreateToggle({
-    Name = "Kill / Unload Script Now (Stop All Loops & Close UI)",
+    Name = "Kill / Unload Script Now (Stop Loops & Close UI)",
     CurrentValue = false,
     Callback = function(Value)
         if Value then
             killAndUnloadScript()
+        end
+    end
+})
+
+SecurityTab:CreateToggle({
+    Name = "Force Hard Client Crash (Closes Roblox Immediately)",
+    CurrentValue = false,
+    Callback = function(Value)
+        if Value then
+            forceHardClientCrash()
         end
     end
 })
