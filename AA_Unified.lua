@@ -1,16 +1,25 @@
 -- ============================================================================
--- ANIME ADVENTURES: UNIFIED RAYFIELD HUB (v2.1)
--- Hardcoded Exact Paths from F9 Console:
---   • Pod: workspace.enel_ship._summereventp
---   • Select Mode UI: PlayerGui.NotificationWindows.Popups (MatchmakingPrompt / Auto)
---   • Captcha UI: PlayerGui.NotificationWindows.Popups.PopupTemplate.CaptchaWindow
+-- ANIME ADVENTURES: UNIFIED RAYFIELD HUB (v2.3)
+-- Changes in v2.3:
+--   • Automatic Anti-Duplicate Guard (kills previous instance on Delta rejoin / re-exec)
+--   • Added "Kill / Unload Script Now" toggle in Security & Captcha tab
+--   • Cleanly stops all background loops, disconnects events & destroys Rayfield UI
 -- ============================================================================
+
+local env = (getgenv and getgenv()) or _G
+
+-- Kill any older running instance immediately so Delta rejoin / re-exec never duplicates
+if type(env.AA_UnifiedHub_Kill) == "function" then
+    pcall(env.AA_UnifiedHub_Kill)
+    task.wait(0.15)
+end
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local HttpService = game:GetService("HttpService")
 local VirtualUser = game:GetService("VirtualUser")
 local VirtualInputManager = game:GetService("VirtualInputManager")
+local CoreGui = game:GetService("CoreGui")
 
 local LocalPlayer = Players.LocalPlayer
 local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
@@ -18,6 +27,24 @@ local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
 local LOBBY_PLACE_ID = 8304191830
 local MACRO_FOLDER = "AA_Unified_Hub/Macros"
 local GITHUB_RAW_URL = "https://raw.githubusercontent.com/K4is3l/aa_unifieda/refs/heads/main/AA_Unified.lua"
+
+-- Instance lifecycle tracking
+local InstanceId = tostring(os.clock()) .. "_" .. tostring(math.random(100000, 999999))
+env.AA_UnifiedHub_InstanceId = InstanceId
+local ScriptAlive = true
+local ActiveConnections = {}
+local RayfieldInstance = nil
+
+local function isInstanceAlive()
+    return ScriptAlive and (env.AA_UnifiedHub_InstanceId == InstanceId)
+end
+
+local function trackConnection(conn)
+    if conn then
+        table.insert(ActiveConnections, conn)
+    end
+    return conn
+end
 
 -- ============================================================================
 -- STATE & CONFIGURATION
@@ -85,16 +112,73 @@ local Config = {
     PingUserID = ""
 }
 
+local isRecording = false
+
+-- Master Kill / Cleanup Function
+local function killAndUnloadScript()
+    if not ScriptAlive then return end
+    ScriptAlive = false
+    isRecording = false
+
+    Config.LobbyEnabled = false
+    Config.SummerEnabled = false
+    Config.MistyEnabled = false
+    Config.MansionEnabled = false
+    Config.AutoInventoryPortal = false
+    Config.MacroEnabled = false
+    Config.AutoCaptcha = false
+
+    for _, conn in ipairs(ActiveConnections) do
+        pcall(function()
+            if conn and conn.Connected then
+                conn:Disconnect()
+            end
+        end)
+    end
+    table.clear(ActiveConnections)
+
+    if RayfieldInstance then
+        pcall(function()
+            RayfieldInstance:Destroy()
+        end)
+        RayfieldInstance = nil
+    end
+
+    -- Clean up any leftover Rayfield ScreenGuis in CoreGui / PlayerGui
+    for _, parentContainer in ipairs({ CoreGui, PlayerGui }) do
+        pcall(function()
+            for _, gui in ipairs(parentContainer:GetChildren()) do
+                if gui:IsA("ScreenGui") and (gui.Name:lower():find("rayfield") or gui:FindFirstChild("Main", true)) then
+                    local titleLbl = gui:FindFirstChildWhichIsA("TextLabel", true)
+                    if gui.Name:lower():find("rayfield") or (titleLbl and titleLbl.Text:find("Anime Adventures")) then
+                        gui:Destroy()
+                    end
+                end
+            end
+        end)
+    end
+
+    if env.AA_UnifiedHub_InstanceId == InstanceId then
+        env.AA_UnifiedHub_InstanceId = nil
+        env.AA_UnifiedHub_Kill = nil
+    end
+end
+
+env.AA_UnifiedHub_Kill = killAndUnloadScript
+
 -- ============================================================================
 -- 0. TELEPORT PERSISTENCE
 -- ============================================================================
+local teleportReloadQueued = false
+
 local function registerTeleportAutoReload()
-    if not Config.AutoExecuteOnTeleport then return end
+    if not isInstanceAlive() or not Config.AutoExecuteOnTeleport or teleportReloadQueued then return end
     local queueFunc = (syn and syn.queue_on_teleport)
         or queue_on_teleport
         or (fluxus and fluxus.queue_on_teleport)
 
     if queueFunc then
+        teleportReloadQueued = true
         pcall(function()
             local loaderSnippet = string.format(
                 'task.wait(2); loadstring(game:HttpGet("%s?v=" .. tostring(os.time())))()',
@@ -105,19 +189,21 @@ local function registerTeleportAutoReload()
     end
 end
 
-LocalPlayer.OnTeleport:Connect(function()
-    registerTeleportAutoReload()
-end)
+trackConnection(LocalPlayer.OnTeleport:Connect(function()
+    if isInstanceAlive() then
+        registerTeleportAutoReload()
+    end
+end))
 
 -- ============================================================================
 -- 1. ANTI-AFK PROTECTION
 -- ============================================================================
-LocalPlayer.Idled:Connect(function()
-    if Config.AntiAFK then
+trackConnection(LocalPlayer.Idled:Connect(function()
+    if isInstanceAlive() and Config.AntiAFK then
         VirtualUser:CaptureController()
         VirtualUser:ClickButton2(Vector2.new())
     end
-end)
+end))
 
 -- ============================================================================
 -- 2. DISCORD WEBHOOK DISPATCHER
@@ -125,6 +211,7 @@ end)
 local WebhookStatusLabel = nil
 
 local function updateWebhookStatus(text)
+    if not isInstanceAlive() then return end
     if WebhookStatusLabel then
         pcall(function()
             WebhookStatusLabel:Set("Webhook Status: " .. text)
@@ -141,7 +228,7 @@ local function getHttpRequestFunction()
 end
 
 local function sendDiscordWebhook(title, description, colorDecimal, fields, pingContent)
-    if not Config.WebhookEnabled then return false end
+    if not isInstanceAlive() or not Config.WebhookEnabled then return false end
     local url = tostring(Config.WebhookURL or ""):gsub("%s+", "")
     if not url:match("^https://discord%.com/api/webhooks/") and not url:match("^https://discordapp%.com/api/webhooks/") then
         updateWebhookStatus("Invalid Webhook URL")
@@ -209,7 +296,7 @@ local function isGuiActuallyVisible(guiObj)
 end
 
 local function clickGuiButton(btn)
-    if not btn or not btn:IsA("GuiButton") then return end
+    if not isInstanceAlive() or not btn or not btn:IsA("GuiButton") then return end
     if firesignal then
         pcall(function()
             firesignal(btn.MouseButton1Click)
@@ -259,6 +346,7 @@ local solvingCaptcha = false
 local CaptchaStatusLabel = nil
 
 local function updateCaptchaStatus(text)
+    if not isInstanceAlive() then return end
     if CaptchaStatusLabel then
         pcall(function()
             CaptchaStatusLabel:Set("Captcha Status: " .. text)
@@ -272,7 +360,6 @@ local function getNotificationPopupsFolder()
 end
 
 local function findVisibleCaptchaModal()
-    -- 1. Direct lookup using exact F9 path: NotificationWindows.Popups...CaptchaWindow
     local popups = getNotificationPopupsFolder()
     if popups then
         local captchaWin = popups:FindFirstChild("CaptchaWindow", true)
@@ -281,7 +368,6 @@ local function findVisibleCaptchaModal()
         end
     end
 
-    -- 2. Fallback text search
     for _, obj in ipairs(PlayerGui:GetDescendants()) do
         if obj:IsA("TextLabel") and isGuiActuallyVisible(obj) then
             local lower = obj.Text:lower()
@@ -297,18 +383,18 @@ local function findVisibleCaptchaModal()
 end
 
 local function solveNumericCaptcha(modal)
-    if not Config.AutoCaptcha or solvingCaptcha or not modal then return false end
+    if not isInstanceAlive() or not Config.AutoCaptcha or solvingCaptcha or not modal then return false end
     solvingCaptcha = true
     updateCaptchaStatus("Detected — Solving...")
 
     task.wait(Config.CaptchaDelay)
+    if not isInstanceAlive() then solvingCaptcha = false return false end
 
     local fullCode = nil
     local singleDigits = {}
     local inputBox = nil
     local submitBtn = nil
 
-    -- Direct lookup for ButtonHolder.Yes from F9 log
     local buttonHolder = modal:FindFirstChild("ButtonHolder", true)
     if buttonHolder then
         local yesBtn = buttonHolder:FindFirstChild("Yes") or buttonHolder:FindFirstChildWhichIsA("GuiButton")
@@ -388,7 +474,7 @@ end
 
 local function waitForAndSolveCaptcha(maxWaitSeconds)
     local deadline = os.clock() + (maxWaitSeconds or 2.8)
-    while os.clock() < deadline do
+    while isInstanceAlive() and os.clock() < deadline do
         local modal = findVisibleCaptchaModal()
         if modal then
             return solveNumericCaptcha(modal)
@@ -400,7 +486,7 @@ end
 
 local function initCaptchaWatcher()
     task.spawn(function()
-        while true do
+        while isInstanceAlive() do
             if Config.AutoCaptcha and not solvingCaptcha then
                 local modal = findVisibleCaptchaModal()
                 if modal then
@@ -426,13 +512,12 @@ local function isAnyEventActive()
 end
 
 local function teleportToPart(targetPart)
-    if not targetPart then return end
+    if not isInstanceAlive() or not targetPart then return end
     local character = LocalPlayer.Character or LocalPlayer.CharacterAdded:Wait()
     local hrp = character:WaitForChild("HumanoidRootPart")
     local humanoid = character:FindFirstChildOfClass("Humanoid")
 
     hrp.AssemblyLinearVelocity = Vector3.zero
-    -- Exact standing offset on enel_ship._summereventp from F9 log (Y + 3.3 studs)
     hrp.CFrame = CFrame.new(targetPart.Position + Vector3.new(0, 3.3, 0))
 
     if humanoid then
@@ -500,6 +585,7 @@ local function selectStageAndStart()
     end
 
     task.wait(1)
+    if not isInstanceAlive() then return end
 
     if startRemote and startRemote:IsA("RemoteFunction") then
         pcall(function()
@@ -509,13 +595,15 @@ local function selectStageAndStart()
 end
 
 local function runLobbyLoop()
-    while true do
+    while isInstanceAlive() do
         if Config.LobbyEnabled and not isAnyEventActive() and not solvingCaptcha then
             local pod = findTargetPod(Config.TargetZone)
             if pod then
                 teleportToPart(pod)
                 task.wait(0.8)
-                selectStageAndStart()
+                if isInstanceAlive() then
+                    selectStageAndStart()
+                end
                 task.wait(5)
             end
         end
@@ -524,11 +612,13 @@ local function runLobbyLoop()
 end
 
 -- ============================================================================
--- 5B. EVENTS ENGINE: EXACT enel_ship._summereventp + MatchmakingPrompt + Captcha
+-- 5B. EVENTS ENGINE: COMBINED AUTO-TP TO enel_ship._summereventp + FARM LOOP
 -- ============================================================================
 local EventStatusLabel = nil
+local summerActionLock = false
 
 local function updateEventStatus(text)
+    if not isInstanceAlive() then return end
     if EventStatusLabel then
         pcall(function()
             EventStatusLabel:Set("Event Status: " .. text)
@@ -536,7 +626,6 @@ local function updateEventStatus(text)
     end
 end
 
--- Uses the exact F9 path: PlayerGui.NotificationWindows.Popups (MatchmakingPrompt & MatchmakingPromptAuto)
 local function getVisibleMatchmakingButtons()
     local playHereBtn = nil
     local findMatchBtn = nil
@@ -585,7 +674,6 @@ local function clickPortalPromptChoice(choiceText)
 end
 
 local function teleportToSummerPortalNow()
-    -- 1. Exact path from F9 screenshot: Workspace.enel_ship._summereventp
     local enelShip = workspace:FindFirstChild("enel_ship")
     local summerPod = enelShip and enelShip:FindFirstChild("_summereventp") or workspace:FindFirstChild("_summereventp", true)
 
@@ -595,7 +683,6 @@ local function teleportToSummerPortalNow()
         return true
     end
 
-    -- 2. Fallback: Exact HUD EventTeleport button from F9 screenshot (LeftUI_test.Buttons.EventTeleport)
     local leftUI = PlayerGui:FindFirstChild("LeftUI_test")
     local buttons = leftUI and leftUI:FindFirstChild("Buttons")
     local eventTpBtn = buttons and buttons:FindFirstChild("EventTeleport")
@@ -640,8 +727,8 @@ local function triggerFindMatchWithCaptcha(eventLabel)
 
     updateEventStatus(eventLabel .. " — Clicked 'Find Match', checking CaptchaWindow...")
     local solvedCaptcha = waitForAndSolveCaptcha(2.8)
+    if not isInstanceAlive() then return false end
 
-    -- Every Find Match triggers CaptchaWindow before matchmaking; re-click Find Match if prompt remains open
     if solvedCaptcha then
         task.wait(0.5)
         if isPortalPromptVisible() then
@@ -658,6 +745,8 @@ local function triggerFindMatchWithCaptcha(eventLabel)
 end
 
 local function executePortalQueueMode(eventLabel, queueMode, levelIdentifier)
+    if not isInstanceAlive() then return false end
+
     if queueMode == "Play Here" then
         if clickPortalPromptChoice("play here") then
             updateEventStatus(eventLabel .. " — Clicked 'Play Here'")
@@ -671,7 +760,7 @@ local function executePortalQueueMode(eventLabel, queueMode, levelIdentifier)
         if triggerFindMatchWithCaptcha(eventLabel) then
             updateEventStatus(eventLabel .. " — Waiting " .. Config.QueueFallbackDelay .. "s before 'Play Here'")
             task.wait(Config.QueueFallbackDelay)
-            if isPortalPromptVisible() and clickPortalPromptChoice("play here") then
+            if isInstanceAlive() and isPortalPromptVisible() and clickPortalPromptChoice("play here") then
                 updateEventStatus(eventLabel .. " — Switched to 'Play Here'")
             end
             return true
@@ -698,7 +787,29 @@ local function executePortalQueueMode(eventLabel, queueMode, levelIdentifier)
     return false
 end
 
+local function isInActiveMatch()
+    return (workspace:FindFirstChild("_MAP") ~= nil) or (workspace:FindFirstChild("_UNITS") ~= nil)
+end
+
+local function executeSummerEventStep()
+    if not isInstanceAlive() or summerActionLock or solvingCaptcha or not Config.SummerEnabled then return end
+    if isInActiveMatch() then return end
+
+    summerActionLock = true
+    if isPortalPromptVisible() then
+        executePortalQueueMode("Summer Event", Config.SummerQueueMode, "summer_hunt")
+    elseif teleportToSummerPortalNow() then
+        task.wait(0.85)
+        if isInstanceAlive() and Config.SummerEnabled then
+            executePortalQueueMode("Summer Event", Config.SummerQueueMode, "summer_hunt")
+        end
+    end
+    task.wait(1.5)
+    summerActionLock = false
+end
+
 local function openAndStartInventoryPortal()
+    if not isInstanceAlive() then return false end
     local targetKeywords = {}
     if Config.InventoryPortalType == "Explosion Mage Portal" then
         targetKeywords = { "explosion", "megumin", "crimson" }
@@ -786,7 +897,7 @@ local function openAndStartInventoryPortal()
 end
 
 local function handleSummerWaveCards()
-    if not Config.AutoSummerCards then return end
+    if not isInstanceAlive() or not Config.AutoSummerCards then return end
 
     local cardButtons = {}
     for _, obj in ipairs(PlayerGui:GetDescendants()) do
@@ -827,25 +938,15 @@ local function handleSummerWaveCards()
     end
 end
 
-local function isInActiveMatch()
-    return (workspace:FindFirstChild("_MAP") ~= nil) or (workspace:FindFirstChild("_UNITS") ~= nil)
-end
-
 local function runEventsLoop()
-    while true do
+    while isInstanceAlive() do
         if not solvingCaptcha then
             local inMatch = isInActiveMatch()
 
             if Config.SummerEnabled then
                 if not inMatch then
-                    if isPortalPromptVisible() then
-                        executePortalQueueMode("Summer Event", Config.SummerQueueMode, "summer_hunt")
-                        task.wait(2.5)
-                    elseif teleportToSummerPortalNow() then
-                        task.wait(0.85)
-                        executePortalQueueMode("Summer Event", Config.SummerQueueMode, "summer_hunt")
-                        task.wait(2.5)
-                    end
+                    executeSummerEventStep()
+                    task.wait(1.5)
                 else
                     handleSummerWaveCards()
                 end
@@ -888,7 +989,6 @@ end
 -- ============================================================================
 -- 6. MACRO RECORDER, JSON STORAGE & SMART PATH + ELEVATED CLIFF AUTO-PLACE
 -- ============================================================================
-local isRecording = false
 local recordStartTime = 0
 local RecordedActions = {}
 local PlaybackStepIndex = 1
@@ -899,6 +999,7 @@ local smartPlacedCounts = {}
 local MacroStatusLabel = nil
 
 local function updateMacroStatus(text)
+    if not isInstanceAlive() then return end
     if MacroStatusLabel then
         pcall(function()
             MacroStatusLabel:Set("Macro Status: " .. text)
@@ -981,14 +1082,16 @@ local function loadMacroFromJSON(macroName)
 end
 
 local function initMacroRecorderHook()
+    if env.AA_UnifiedHub_HookInstalled then return end
     if not hookmetamethod or not getnamecallmethod then return end
+    env.AA_UnifiedHub_HookInstalled = true
 
     local oldNamecall
     oldNamecall = hookmetamethod(game, "__namecall", newcclosure(function(self, ...)
         local method = getnamecallmethod()
         local args = { ... }
 
-        if isRecording and not checkcaller() and (method == "InvokeServer" or method == "FireServer") then
+        if isInstanceAlive() and isRecording and not checkcaller() and (method == "InvokeServer" or method == "FireServer") then
             local remoteName = tostring(self.Name):lower()
             local elapsed = math.floor((os.clock() - recordStartTime) * 100) / 100
 
@@ -1256,7 +1359,7 @@ local function scrapeMatchSummary()
 end
 
 local function runRecordedPlayback()
-    if #RecordedActions == 0 then return end
+    if not isInstanceAlive() or #RecordedActions == 0 then return end
     if PlaybackStartTime == 0 then PlaybackStartTime = os.clock() end
     local c2s = getEndpoints()
     if not c2s then return end
@@ -1311,6 +1414,7 @@ local function runRecordedPlayback()
 end
 
 local function runSmartPathPlacement()
+    if not isInstanceAlive() then return end
     local c2s = getEndpoints()
     if not c2s then return end
 
@@ -1321,6 +1425,7 @@ local function runSmartPathPlacement()
 
         if spawnRemote and #equippedUnits > 0 then
             for slotIdx, unitInfo in ipairs(equippedUnits) do
+                if not isInstanceAlive() then return end
                 local uuid = unitInfo.uuid
                 smartPlacedCounts[uuid] = smartPlacedCounts[uuid] or 0
 
@@ -1348,6 +1453,7 @@ local function runSmartPathPlacement()
         local unitsFolder = workspace:FindFirstChild("_UNITS") or workspace:FindFirstChild("Units")
         if upgradeRemote and unitsFolder then
             for _, unitModel in ipairs(unitsFolder:GetChildren()) do
+                if not isInstanceAlive() then return end
                 local owner = unitModel:FindFirstChild("Owner") or unitModel:FindFirstChild("_stats")
                 if owner and tostring(owner.Value):find(LocalPlayer.Name) then
                     pcall(function()
@@ -1362,6 +1468,7 @@ local function runSmartPathPlacement()
 end
 
 local function checkReplayScreen()
+    if not isInstanceAlive() then return end
     for _, obj in ipairs(PlayerGui:GetDescendants()) do
         if obj:IsA("TextButton") and isGuiActuallyVisible(obj) then
             local txt = obj.Text:lower()
@@ -1405,7 +1512,7 @@ local function checkReplayScreen()
 end
 
 local function runMatchLoop()
-    while true do
+    while isInstanceAlive() do
         if Config.MacroEnabled and not isRecording and isInActiveMatch() and not solvingCaptcha then
             if Config.MacroMode == "Recorded JSON" then
                 runRecordedPlayback()
@@ -1424,11 +1531,12 @@ end
 -- 7. RAYFIELD UI INITIALIZATION
 -- ============================================================================
 local Rayfield = loadstring(game:HttpGet("https://sirius.menu/rayfield"))()
+if not isInstanceAlive() then return end
 
 local Window = Rayfield:CreateWindow({
-    Name = "Anime Adventures | Unified Hub (v2.1)",
-    LoadingTitle = "Anime Adventures Suite v2.1",
-    LoadingSubtitle = "Exact enel_ship._summereventp TP • MatchmakingPrompt • CaptchaWindow",
+    Name = "Anime Adventures | Unified Hub (v2.3)",
+    LoadingTitle = "Anime Adventures Suite v2.3",
+    LoadingSubtitle = "Anti-Duplicate Guard (Delta Rejoin Safe) • Kill / Unload Toggle",
     ConfigurationSaving = {
         Enabled = true,
         FolderName = "AA_Unified_Hub",
@@ -1436,16 +1544,17 @@ local Window = Rayfield:CreateWindow({
     },
     KeySystem = false
 })
+RayfieldInstance = Rayfield
 
 -- TAB 1: EVENTS (SUMMER EVENT, MISTY VILLAGE, INFINITY MANSION & PORTALS)
 local EventsTab = Window:CreateTab("Events (Summer / 3x)", 4483362458)
 
 EventStatusLabel = EventsTab:CreateLabel("Event Status: Idle")
 
-EventsTab:CreateSection("1. Summer Event (enel_ship._summereventp + Find Match + Captcha)")
+EventsTab:CreateSection("1. Summer Event (Auto-TP to enel_ship._summereventp + Queue + Captcha)")
 
 EventsTab:CreateToggle({
-    Name = "Auto-TP & Farm Summer Event",
+    Name = "Auto-TP & Farm Summer Event (enel_ship Pod)",
     CurrentValue = Config.SummerEnabled,
     Flag = "SummerEnabled",
     Callback = function(Value)
@@ -1456,6 +1565,9 @@ EventsTab:CreateToggle({
             Config.AutoInventoryPortal = false
             Config.LobbyEnabled = false
             updateEventStatus("Summer Event Active (" .. Config.SummerQueueMode .. ")")
+            task.spawn(executeSummerEventStep)
+        else
+            updateEventStatus("Summer Event Stopped")
         end
     end
 })
@@ -1468,16 +1580,6 @@ EventsTab:CreateDropdown({
     Flag = "SummerQueueMode",
     Callback = function(Options)
         Config.SummerQueueMode = Options[1]
-    end
-})
-
-EventsTab:CreateButton({
-    Name = "TP to Summer Event Pad & Find Match Now",
-    Callback = function()
-        if teleportToSummerPortalNow() then
-            task.wait(0.85)
-            executePortalQueueMode("Summer Event", Config.SummerQueueMode, "summer_hunt")
-        end
     end
 })
 
@@ -1868,7 +1970,7 @@ SecurityTab:CreateSlider({
     Callback = function(Value) Config.CaptchaDelay = Value end
 })
 
-SecurityTab:CreateSection("Session & Hub Controls")
+SecurityTab:CreateSection("Session, Anti-Duplicate & Kill Switch")
 SecurityTab:CreateToggle({
     Name = "Anti-AFK Kick Prevention",
     CurrentValue = Config.AntiAFK,
@@ -1886,10 +1988,21 @@ SecurityTab:CreateToggle({
     end
 })
 
+SecurityTab:CreateToggle({
+    Name = "Kill / Unload Script Now (Stop All Loops & Close UI)",
+    CurrentValue = false,
+    Callback = function(Value)
+        if Value then
+            killAndUnloadScript()
+        end
+    end
+})
+
 SecurityTab:CreateButton({
-    Name = "Reload Latest Version from GitHub",
+    Name = "Restart / Re-Execute Cleanly from GitHub",
     Callback = function()
-        Rayfield:Destroy()
+        killAndUnloadScript()
+        task.wait(0.2)
         loadstring(game:HttpGet(GITHUB_RAW_URL .. "?v=" .. tostring(os.time())))()
     end
 })
