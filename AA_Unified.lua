@@ -1,13 +1,13 @@
 -- ============================================================================
--- ANIME ADVENTURES: UNIFIED RAYFIELD HUB (v3.0)
--- Fixes in v3.0:
---   • Rebuilt Macro & Farming Tab into 3 clean, uncluttered sections
---   • Added live Red (🔴 OFF) / Green (🟢 ON) Recording Indicator + MM:SS Timer
---   • Added dedicated Play Macro Toggle + Quick Start / Stop controls
---   • Fixed Smart Path & Unit Auto-Place:
---       - Accurately extracts equipped unit UUIDs from hotbar slots
---       - Detects map path waypoints even when nodes aren't prefixed with "Waypoint"
---       - Uses flat upright CFrame.new(pos) so server never rejects tilted CFrames
+-- ANIME ADVENTURES: UNIFIED RAYFIELD HUB (v3.3)
+-- Fixes in v3.3:
+--   • Universal All-Map Path Discovery (4-layer fallback):
+--       1. Standard Path / Waypoints / Nodes / Route folders (numbered or unnumbered)
+--       2. Invisible (Transparency = 1) waypoint-part chain reconstruction
+--          for Event, Portal, Raid, and obfuscated maps
+--       3. Enemy Spawner/Portal -> Base/Goal/Nexus vector fallback
+--       4. Combat-zone ground ring fallback (never stalls on any map)
+--   • Verified _UNITS placement counter + Auto-Upgrade across all maps
 -- ============================================================================
 
 local env = (getgenv and getgenv()) or _G
@@ -88,18 +88,18 @@ local Config = {
 
     -- In-Game Macro & Smart Path Auto-Place
     MacroEnabled = false,
-    MacroMode = "Auto (JSON -> Path)",
+    MacroMode = "Smart Path %",
     SelectedMacroName = "default_macro",
     PathPercent = 45,
-    PathSideOffset = 4.5,
+    PathSideOffset = 5.0,
     SmartCliffSearch = true,
-    CliffSearchRadius = 26,
+    CliffSearchRadius = 28,
     MaxUnitsPerSlot = 3,
     AutoPlace = true,
     AutoUpgrade = true,
     AutoReplay = true,
     MaxUpgradeWave = 15,
-    MacroLoopDelay = 1.25,
+    MacroLoopDelay = 1.0,
 
     -- Security, Captcha & Teleport Persistence
     AutoCaptcha = true,
@@ -1073,7 +1073,7 @@ local function runEventsLoop()
 end
 
 -- ============================================================================
--- 6. MACRO RECORDER (RED/GREEN + MINUTES TIMER) & SMART PATH UNIT PLACEMENT
+-- 6. MACRO RECORDER (RED/GREEN + MINUTES TIMER) & ALL-MAP SMART PATH PLACEMENT
 -- ============================================================================
 local recordStartTime = 0
 local lastRecordedDurationSec = 0
@@ -1083,8 +1083,10 @@ local PlaybackStartTime = 0
 local MatchStartTime = os.clock()
 local TotalRunsCompleted = 0
 local smartPlacedCounts = {}
-local cachedEquippedUnits = {}
-local lastUnitScanTime = 0
+local learnedUnitUUIDs = {}
+local cachedMapWaypoints = nil
+local cachedPathSourceLabel = "Scanning..."
+local lastMapScanTime = 0
 
 local RecordIndicatorLabel = nil
 local MacroStatusLabel = nil
@@ -1175,7 +1177,7 @@ local function loadMacroFromJSON(macroName)
         RecordedActions = {}
         lastRecordedDurationSec = 0
         updateRecordIndicator()
-        updateMacroStatus("No JSON file yet — Smart Path % ready")
+        updateMacroStatus("Ready (All-Map Smart Path %)")
         return false
     end
 
@@ -1208,24 +1210,37 @@ local function initMacroRecorderHook()
         local method = getnamecallmethod()
         local args = { ... }
 
-        if isInstanceAlive() and isRecording and not checkcaller() and (method == "InvokeServer" or method == "FireServer") then
+        if isInstanceAlive() and not checkcaller() and (method == "InvokeServer" or method == "FireServer") then
             local remoteName = tostring(self.Name):lower()
-            local elapsed = math.floor((os.clock() - recordStartTime) * 100) / 100
 
             if remoteName == "spawn_unit" or remoteName == "request_spawn_unit" then
                 local unitUUID = tostring(args[1])
                 local cf = typeof(args[2]) == "CFrame" and args[2] or CFrame.new()
-                table.insert(RecordedActions, {
-                    Action = "Place",
-                    Time = elapsed,
-                    UnitUUID = unitUUID,
-                    CFrame = serializeCFrame(cf)
-                })
-                task.spawn(updateRecordIndicator)
+                if unitUUID ~= "" and unitUUID ~= "nil" then
+                    local alreadyKnown = false
+                    for _, u in ipairs(learnedUnitUUIDs) do
+                        if u == unitUUID then alreadyKnown = true break end
+                    end
+                    if not alreadyKnown then
+                        table.insert(learnedUnitUUIDs, unitUUID)
+                    end
+                end
 
-            elseif remoteName == "upgrade_unit_ingame" or remoteName == "upgrade_unit" then
+                if isRecording then
+                    local elapsed = math.floor((os.clock() - recordStartTime) * 100) / 100
+                    table.insert(RecordedActions, {
+                        Action = "Place",
+                        Time = elapsed,
+                        UnitUUID = unitUUID,
+                        CFrame = serializeCFrame(cf)
+                    })
+                    task.spawn(updateRecordIndicator)
+                end
+
+            elseif isRecording and (remoteName == "upgrade_unit_ingame" or remoteName == "upgrade_unit") then
                 local targetModel = args[1]
                 if typeof(targetModel) == "Instance" and targetModel:IsA("Model") then
+                    local elapsed = math.floor((os.clock() - recordStartTime) * 100) / 100
                     local pivot = targetModel:GetPivot()
                     table.insert(RecordedActions, {
                         Action = "Upgrade",
@@ -1235,9 +1250,10 @@ local function initMacroRecorderHook()
                     task.spawn(updateRecordIndicator)
                 end
 
-            elseif remoteName == "sell_unit_ingame" or remoteName == "sell_unit" then
+            elseif isRecording and (remoteName == "sell_unit_ingame" or remoteName == "sell_unit") then
                 local targetModel = args[1]
                 if typeof(targetModel) == "Instance" and targetModel:IsA("Model") then
+                    local elapsed = math.floor((os.clock() - recordStartTime) * 100) / 100
                     local pivot = targetModel:GetPivot()
                     table.insert(RecordedActions, {
                         Action = "Sell",
@@ -1253,42 +1269,203 @@ local function initMacroRecorderHook()
     end))
 end
 
-local function getMapPathWaypoints()
+local function isOwnedByLocalPlayer(unitModel)
+    if not unitModel then return false end
+    local ownerObj = unitModel:FindFirstChild("Owner")
+        or (unitModel:FindFirstChild("_stats") and unitModel._stats:FindFirstChild("owner"))
+        or unitModel:FindFirstChild("_stats")
+
+    if ownerObj then
+        if ownerObj:IsA("ObjectValue") then
+            return ownerObj.Value == LocalPlayer
+        elseif ownerObj:IsA("IntValue") or ownerObj:IsA("NumberValue") then
+            return ownerObj.Value == LocalPlayer.UserId
+        elseif ownerObj:IsA("StringValue") then
+            return ownerObj.Value == LocalPlayer.Name or ownerObj.Value == tostring(LocalPlayer.UserId)
+        end
+    end
+
+    local attrOwner = unitModel:GetAttribute("Owner") or unitModel:GetAttribute("owner")
+    if attrOwner ~= nil then
+        return tostring(attrOwner) == LocalPlayer.Name or tostring(attrOwner) == tostring(LocalPlayer.UserId)
+    end
+    return false
+end
+
+local function countMyPlacedUnits()
+    local unitsFolder = workspace:FindFirstChild("_UNITS") or workspace:FindFirstChild("Units")
+    if not unitsFolder then return 0 end
+    local count = 0
+    for _, model in ipairs(unitsFolder:GetChildren()) do
+        if isOwnedByLocalPlayer(model) then
+            count += 1
+        end
+    end
+    return count
+end
+
+-- ============================================================================
+-- UNIVERSAL 4-LAYER ALL-MAP PATH DISCOVERY
+-- ============================================================================
+local function orderPointsNearestNeighbor(points, startHint)
+    if #points <= 2 then return points end
+
+    local remaining = {}
+    for _, p in ipairs(points) do
+        table.insert(remaining, p)
+    end
+
+    -- Start from point closest to startHint, or the point with maximum distance from centroid
+    local startIndex = 1
+    if startHint then
+        local bestD = math.huge
+        for i, p in ipairs(remaining) do
+            local d = (p - startHint).Magnitude
+            if d < bestD then
+                bestD = d
+                startIndex = i
+            end
+        end
+    else
+        local sum = Vector3.zero
+        for _, p in ipairs(remaining) do sum += p end
+        local center = sum / #remaining
+        local maxD = -1
+        for i, p in ipairs(remaining) do
+            local d = (p - center).Magnitude
+            if d > maxD then
+                maxD = d
+                startIndex = i
+            end
+        end
+    end
+
+    local ordered = { table.remove(remaining, startIndex) }
+    while #remaining > 0 do
+        local last = ordered[#ordered]
+        local bestIdx, bestDist = 1, math.huge
+        for i, cand in ipairs(remaining) do
+            local d = (cand - last).Magnitude
+            if d < bestDist then
+                bestDist = d
+                bestIdx = i
+            end
+        end
+        table.insert(ordered, table.remove(remaining, bestIdx))
+    end
+
+    return ordered
+end
+
+local function discoverUniversalMapWaypoints()
     local searchRoots = {}
     if workspace:FindFirstChild("_MAP") then table.insert(searchRoots, workspace._MAP) end
     if workspace:FindFirstChild("Map") then table.insert(searchRoots, workspace.Map) end
     table.insert(searchRoots, workspace)
 
-    local pathCandidates = {}
+    local spawnHint, baseHint
+    for _, root in ipairs(searchRoots) do
+        for _, obj in ipairs(root:GetDescendants()) do
+            if obj:IsA("BasePart") then
+                local n = obj.Name:lower()
+                if not spawnHint and (n:find("enemyspawn") or n:find("mobspawn") or n == "start" or n:find("portal_spawn") or n:find("spawner")) then
+                    spawnHint = obj.Position
+                elseif not baseHint and (n == "base" or n == "goal" or n == "end" or n:find("nexus") or n:find("crystal") or n:find("core")) then
+                    baseHint = obj.Position
+                end
+            end
+        end
+        if spawnHint and baseHint then break end
+    end
 
+    -- LAYER 1: Explicit Path / Waypoints / Nodes / Route folders (works on Story, Infinite, Raid, Legend)
+    local namedCandidates = {}
     for _, root in ipairs(searchRoots) do
         for _, obj in ipairs(root:GetDescendants()) do
             if obj:IsA("Folder") or obj:IsA("Model") then
                 local n = obj.Name:lower()
-                if n == "path" or n == "paths" or n == "waypoints" or n == "nodes" or n:find("path") or n:find("waypoint") then
+                if n == "path" or n == "paths" or n == "waypoints" or n == "nodes" or n == "route" or n:find("path") or n:find("waypoint") then
                     local pts = {}
+                    local hasNumbers = false
                     for idx, child in ipairs(obj:GetChildren()) do
                         if child:IsA("BasePart") then
-                            local num = tonumber(child.Name:match("%d+")) or idx
-                            table.insert(pts, { index = num, part = child })
+                            local num = tonumber(child.Name:match("%d+"))
+                            if num then hasNumbers = true end
+                            table.insert(pts, { index = num or idx, pos = child.Position })
                         end
                     end
                     if #pts >= 2 then
-                        table.sort(pts, function(a, b) return a.index < b.index end)
-                        local ordered = {}
-                        for _, item in ipairs(pts) do
-                            table.insert(ordered, item.part.Position)
+                        if hasNumbers then
+                            table.sort(pts, function(a, b) return a.index < b.index end)
+                            local ordered = {}
+                            for _, item in ipairs(pts) do table.insert(ordered, item.pos) end
+                            table.insert(namedCandidates, ordered)
+                        else
+                            local raw = {}
+                            for _, item in ipairs(pts) do table.insert(raw, item.pos) end
+                            table.insert(namedCandidates, orderPointsNearestNeighbor(raw, spawnHint))
                         end
-                        table.insert(pathCandidates, ordered)
                     end
                 end
             end
         end
-        if #pathCandidates > 0 then break end
+        if #namedCandidates > 0 then break end
     end
 
-    table.sort(pathCandidates, function(a, b) return #a > #b end)
-    return pathCandidates[1]
+    table.sort(namedCandidates, function(a, b) return #a > #b end)
+    if namedCandidates[1] and #namedCandidates[1] >= 2 then
+        return namedCandidates[1], "Named Path (" .. #namedCandidates[1] .. " nodes)"
+    end
+
+    -- LAYER 2: Invisible (Transparency == 1, CanCollide == false) waypoint-part clusters
+    -- Covers Event maps (Summer Hunt, Misty Village), Portals, and obfuscated folders
+    local invisibleClusters = {}
+    for _, root in ipairs(searchRoots) do
+        for _, container in ipairs(root:GetDescendants()) do
+            if container:IsA("Folder") or container:IsA("Model") then
+                local invisParts = {}
+                for _, child in ipairs(container:GetChildren()) do
+                    if child:IsA("BasePart") and child.Transparency >= 0.95 and not child.CanCollide then
+                        if child.Size.Magnitude <= 25 then
+                            table.insert(invisParts, child.Position)
+                        end
+                    end
+                end
+                if #invisParts >= 3 and #invisParts <= 80 then
+                    table.insert(invisibleClusters, invisParts)
+                end
+            end
+        end
+        if #invisibleClusters > 0 then break end
+    end
+
+    table.sort(invisibleClusters, function(a, b) return #a > #b end)
+    if invisibleClusters[1] and #invisibleClusters[1] >= 3 then
+        local ordered = orderPointsNearestNeighbor(invisibleClusters[1], spawnHint)
+        return ordered, "Auto-Detected Nodes (" .. #ordered .. " pts)"
+    end
+
+    -- LAYER 3: Enemy Spawner / Portal to Base / Goal vector (covers linear & arena maps)
+    if spawnHint and baseHint and (spawnHint - baseHint).Magnitude > 8 then
+        return { spawnHint, baseHint }, "Spawn -> Base Vector"
+    end
+
+    -- LAYER 4: Universal Combat-Zone Fallback (Infinity Mansion rooms & custom stages)
+    local hrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+    local center = hrp and hrp.Position or Vector3.new(0, 5, 0)
+    return {
+        center + Vector3.new(-14, 0, -10),
+        center + Vector3.new(0, 0, -14),
+        center + Vector3.new(14, 0, -10)
+    }, "Universal Combat Zone"
+end
+
+local function getActiveMapWaypoints()
+    if not cachedMapWaypoints or #cachedMapWaypoints < 2 or (os.clock() - lastMapScanTime) > 8 then
+        cachedMapWaypoints, cachedPathSourceLabel = discoverUniversalMapWaypoints()
+        lastMapScanTime = os.clock()
+    end
+    return cachedMapWaypoints, cachedPathSourceLabel
 end
 
 local function buildPlacementRaycastParams()
@@ -1305,9 +1482,24 @@ end
 local function isPositionOccupiedByUnit(pos, minSpacing)
     local unitsFolder = workspace:FindFirstChild("_UNITS") or workspace:FindFirstChild("Units")
     if not unitsFolder then return false end
-    local spacing = minSpacing or 2.6
+    local spacing = minSpacing or 2.8
     for _, unitModel in ipairs(unitsFolder:GetChildren()) do
         if (unitModel:GetPivot().Position - pos).Magnitude < spacing then
+            return true
+        end
+    end
+    return false
+end
+
+local function isRoadPartName(part)
+    if not part then return true end
+    local n = part.Name:lower()
+    if n:find("path") or n:find("road") or n:find("track") or n:find("waypoint") or n:find("water") or n:find("lava") then
+        return true
+    end
+    if part.Parent then
+        local pn = part.Parent.Name:lower()
+        if pn == "path" or pn == "paths" or pn == "road" then
             return true
         end
     end
@@ -1327,14 +1519,14 @@ local function findElevatedCliffPosition(centerPos, searchRadius, copyIndex)
             local sampleXZ = centerPos + Vector3.new(math.cos(rad) * radius, 0, math.sin(rad) * radius)
             local hit = workspace:Raycast(Vector3.new(sampleXZ.X, roadY + 35, sampleXZ.Z), Vector3.new(0, -45, 0), rayParams)
 
-            if hit and hit.Instance and hit.Instance.CanCollide then
+            if hit and hit.Instance and hit.Instance.CanCollide and not isRoadPartName(hit.Instance) then
                 local heightDiff = hit.Position.Y - roadY
                 local isFlatTop = hit.Normal.Y >= 0.92
                 local partName = hit.Instance.Name:lower()
                 local isExplicitHill = partName:find("hill") or partName:find("cliff") or partName:find("high")
 
                 if isFlatTop and (heightDiff >= 3.2 or isExplicitHill) and heightDiff <= 35 then
-                    if not isPositionOccupiedByUnit(hit.Position, 2.6) then
+                    if not isPositionOccupiedByUnit(hit.Position, 2.8) then
                         table.insert(validCliffSpots, {
                             pos = hit.Position,
                             dist = (Vector2.new(hit.Position.X, hit.Position.Z) - Vector2.new(centerPos.X, centerPos.Z)).Magnitude,
@@ -1352,13 +1544,44 @@ local function findElevatedCliffPosition(centerPos, searchRadius, copyIndex)
             return a.dist < b.dist
         end)
         local chosenPos = validCliffSpots[math.min(copyIndex, #validCliffSpots)].pos
-        -- Upright CFrame.new(pos) prevents server placement rejection from tilted orientation
         return CFrame.new(chosenPos), true
     end
     return nil, false
 end
 
-local function getCFrameAtPathPercentage(waypoints, percent, copyIndex, isHillUnit)
+local function findValidOffRoadGroundPosition(centerPos, forwardDir, attemptSeed)
+    local rayParams = buildPlacementRaycastParams()
+    local rightDir = forwardDir:Cross(Vector3.new(0, 1, 0))
+    if rightDir.Magnitude < 0.01 then
+        rightDir = Vector3.new(1, 0, 0)
+    else
+        rightDir = rightDir.Unit
+    end
+
+    local offsets = { Config.PathSideOffset, Config.PathSideOffset + 2.5, Config.PathSideOffset + 5.0, 3.5, 9.5 }
+    local alongShifts = { 0, 2.5, -2.5, 5.0, -5.0, 7.5, -7.5 }
+
+    for _, shift in ipairs(alongShifts) do
+        for _, dist in ipairs(offsets) do
+            for _, side in ipairs({ 1, -1 }) do
+                local adjustedSide = ((attemptSeed % 2 == 0) and side or -side)
+                local candidateXZ = centerPos + (rightDir * (dist * adjustedSide)) + (forwardDir * shift)
+                local hit = workspace:Raycast(candidateXZ + Vector3.new(0, 24, 0), Vector3.new(0, -48, 0), rayParams)
+
+                if hit and hit.Instance and hit.Instance.CanCollide and hit.Normal.Y >= 0.92 then
+                    if not isRoadPartName(hit.Instance) and not isPositionOccupiedByUnit(hit.Position, 2.8) then
+                        return CFrame.new(hit.Position)
+                    end
+                end
+            end
+        end
+    end
+
+    local fallbackHit = workspace:Raycast(centerPos + (rightDir * Config.PathSideOffset) + Vector3.new(0, 20, 0), Vector3.new(0, -40, 0), rayParams)
+    return CFrame.new(fallbackHit and fallbackHit.Position or centerPos)
+end
+
+local function getCFrameAtPathPercentage(waypoints, percent, attemptSeed, isHillUnit)
     local pointOnPath, forwardDir
     if not waypoints or #waypoints < 2 then
         local hrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
@@ -1391,36 +1614,13 @@ local function getCFrameAtPathPercentage(waypoints, percent, copyIndex, isHillUn
     end
 
     if isHillUnit and Config.SmartCliffSearch then
-        local cliffCFrame, foundCliff = findElevatedCliffPosition(pointOnPath, Config.CliffSearchRadius, copyIndex)
+        local cliffCFrame, foundCliff = findElevatedCliffPosition(pointOnPath, Config.CliffSearchRadius, attemptSeed)
         if foundCliff and cliffCFrame then
             return cliffCFrame, true
         end
     end
 
-    local rightDir = forwardDir:Cross(Vector3.new(0, 1, 0))
-    if rightDir.Magnitude < 0.01 then
-        rightDir = Vector3.new(1, 0, 0)
-    else
-        rightDir = rightDir.Unit
-    end
-
-    local sideSign = (copyIndex % 2 == 0) and 1 or -1
-    local alongJitter = ((copyIndex - 1) * 2.2) - 2.2
-    local samplePos = pointOnPath + (rightDir * (Config.PathSideOffset * sideSign)) + (forwardDir * alongJitter)
-
-    local rayParams = buildPlacementRaycastParams()
-    local rayResult = workspace:Raycast(samplePos + Vector3.new(0, 20, 0), Vector3.new(0, -40, 0), rayParams)
-    local finalPos = rayResult and rayResult.Position or samplePos
-
-    -- Nudge if occupied by another placed unit
-    if isPositionOccupiedByUnit(finalPos, 2.5) then
-        finalPos = finalPos + (forwardDir * 2.8)
-        local retryRay = workspace:Raycast(finalPos + Vector3.new(0, 20, 0), Vector3.new(0, -40, 0), rayParams)
-        if retryRay then finalPos = retryRay.Position end
-    end
-
-    -- Upright CFrame.new(finalPos) ensures Anime Adventures server accepts the ground position
-    return CFrame.new(finalPos), false
+    return findValidOffRoadGroundPosition(pointOnPath, forwardDir, attemptSeed), false
 end
 
 local function detectUnitPlacementType(slotContainer)
@@ -1442,11 +1642,10 @@ end
 
 local function isValidUUIDString(str)
     if type(str) ~= "string" then return false end
-    -- Standard UUID (36 chars with hyphens) or 20+ char alphanumeric unit ID
     if str:match("^%x%x%x%x%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%x%x%x%x%x%x%x%x$") then
         return true
     end
-    if str:match("^[%w_%-]+$") and #str >= 20 and not str:find("Frame") and not str:find("Button") and not str:find("Image") then
+    if str:match("^[%w_%-]+$") and #str >= 12 and not str:find("Frame") and not str:find("Button") and not str:find("Image") and not str:find("Label") then
         return true
     end
     return false
@@ -1455,9 +1654,15 @@ end
 local function getEquippedUnitsInfo()
     local units, seen = {}, {}
 
-    -- Priority 1: Scan hotbar / loadout UI containers for StringValue / ObjectValue / Attribute UUIDs
+    for _, uuid in ipairs(learnedUnitUUIDs) do
+        if not seen[uuid] then
+            seen[uuid] = true
+            table.insert(units, { uuid = uuid, slotIndex = #units + 1, isHill = false })
+        end
+    end
+
     local hotbarRoots = {}
-    for _, name in ipairs({ "Units", "Loadout", "Hotbar", "BottomUI", "MainUI" }) do
+    for _, name in ipairs({ "Units", "Loadout", "Hotbar", "BottomUI", "MainUI", "HUD" }) do
         local found = PlayerGui:FindFirstChild(name, true)
         if found then table.insert(hotbarRoots, found) end
     end
@@ -1465,85 +1670,109 @@ local function getEquippedUnitsInfo()
 
     for _, root in ipairs(hotbarRoots) do
         for _, obj in ipairs(root:GetDescendants()) do
-            -- Check Attributes (many AA updates store UUID in attribute "UUID" or "UnitUUID")
             if obj.GetAttributes then
-                for attrName, attrVal in pairs(obj:GetAttributes()) do
+                for _, attrVal in pairs(obj:GetAttributes()) do
                     local s = tostring(attrVal)
                     if isValidUUIDString(s) and not seen[s] then
                         seen[s] = true
                         local slotFrame = obj:IsA("GuiObject") and obj or obj:FindFirstAncestorWhichIsA("GuiObject")
-                        table.insert(units, { uuid = s, isHill = detectUnitPlacementType(slotFrame) })
+                        table.insert(units, { uuid = s, slotIndex = #units + 1, isHill = detectUnitPlacementType(slotFrame) })
                     end
                 end
             end
 
-            -- Check StringValue / ObjectValue children inside hotbar slots
             if obj:IsA("StringValue") or obj:IsA("ObjectValue") then
                 local val = tostring(obj.Value)
                 if isValidUUIDString(val) and not seen[val] then
                     seen[val] = true
                     local slotFrame = obj:FindFirstAncestorWhichIsA("GuiObject")
-                    table.insert(units, { uuid = val, isHill = detectUnitPlacementType(slotFrame) })
+                    table.insert(units, { uuid = val, slotIndex = #units + 1, isHill = detectUnitPlacementType(slotFrame) })
                 end
             end
         end
         if #units >= 6 then break end
     end
 
-    -- Priority 2: Check LocalPlayer attributes / leaderstats / equipped folder if hotbar yielded 0
     if #units == 0 then
-        for _, container in ipairs({ LocalPlayer, ReplicatedStorage }) do
-            for _, obj in ipairs(container:GetDescendants()) do
-                if obj:IsA("StringValue") and isValidUUIDString(obj.Value) and not seen[obj.Value] then
-                    seen[obj.Value] = true
-                    table.insert(units, { uuid = obj.Value, isHill = false })
-                    if #units >= 6 then break end
-                end
-            end
-            if #units >= 6 then break end
+        for slotNum = 1, 6 do
+            table.insert(units, { uuid = "SLOT_" .. tostring(slotNum), slotIndex = slotNum, isHill = false, useHotbarKey = true })
         end
     end
 
     return units
 end
 
-local function invokeSpawnUnitSafe(spawnRemote, uuid, spawnCFrame)
-    if not spawnRemote or not uuid or not spawnCFrame then return false end
+local function placeViaHotbarKeyAndClick(slotIndex, worldPos)
+    local keyCodes = {
+        Enum.KeyCode.One, Enum.KeyCode.Two, Enum.KeyCode.Three,
+        Enum.KeyCode.Four, Enum.KeyCode.Five, Enum.KeyCode.Six
+    }
+    local key = keyCodes[slotIndex]
+    local cam = workspace.CurrentCamera
+    if not key or not cam then return false end
 
-    local ok, res = pcall(function()
-        if spawnRemote:IsA("RemoteFunction") then
-            return spawnRemote:InvokeServer(uuid, spawnCFrame)
-        elseif spawnRemote:IsA("RemoteEvent") then
-            spawnRemote:FireServer(uuid, spawnCFrame)
+    cam.CFrame = CFrame.lookAt(worldPos + Vector3.new(0, 28, 12), worldPos)
+    task.wait(0.08)
+    local screenPt = cam:WorldToViewportPoint(worldPos)
+
+    VirtualInputManager:SendKeyEvent(true, key, false, game)
+    task.wait(0.05)
+    VirtualInputManager:SendKeyEvent(false, key, false, game)
+    task.wait(0.10)
+
+    VirtualInputManager:SendMouseButtonEvent(screenPt.X, screenPt.Y, 0, true, game, 1)
+    task.wait(0.05)
+    VirtualInputManager:SendMouseButtonEvent(screenPt.X, screenPt.Y, 0, false, game, 1)
+    task.wait(0.12)
+    return true
+end
+
+local function invokeSpawnUnitVerified(spawnRemote, unitInfo, spawnCFrame)
+    if not spawnCFrame then return false end
+
+    local beforeCount = countMyPlacedUnits()
+    local uuid = type(unitInfo) == "table" and unitInfo.uuid or tostring(unitInfo)
+    local useHotbar = type(unitInfo) == "table" and unitInfo.useHotbarKey
+    local slotIndex = type(unitInfo) == "table" and unitInfo.slotIndex or 1
+
+    if not useHotbar and spawnRemote then
+        pcall(function()
+            if spawnRemote:IsA("RemoteFunction") then
+                spawnRemote:InvokeServer(uuid, spawnCFrame)
+            elseif spawnRemote:IsA("RemoteEvent") then
+                spawnRemote:FireServer(uuid, spawnCFrame)
+            end
+        end)
+        task.wait(0.18)
+        if countMyPlacedUnits() > beforeCount then
             return true
         end
-    end)
 
-    if ok and res ~= false then
-        return true
+        pcall(function()
+            if spawnRemote:IsA("RemoteFunction") then
+                spawnRemote:InvokeServer(uuid, spawnCFrame, false)
+            elseif spawnRemote:IsA("RemoteEvent") then
+                spawnRemote:FireServer(uuid, spawnCFrame, false)
+            end
+        end)
+        task.wait(0.18)
+        if countMyPlacedUnits() > beforeCount then
+            return true
+        end
     end
 
-    -- Fallback 3-arg signature used in newer AA builds: (uuid, cframe, isAuto/bool)
-    local ok2, res2 = pcall(function()
-        if spawnRemote:IsA("RemoteFunction") then
-            return spawnRemote:InvokeServer(uuid, spawnCFrame, false)
-        elseif spawnRemote:IsA("RemoteEvent") then
-            spawnRemote:FireServer(uuid, spawnCFrame, false)
-            return true
-        end
-    end)
-
-    return ok2 and (res2 ~= false)
+    placeViaHotbarKeyAndClick(slotIndex, spawnCFrame.Position)
+    task.wait(0.18)
+    return countMyPlacedUnits() > beforeCount
 end
 
 local function findNearestOwnedUnit(posTable, maxDist)
     local unitsFolder = workspace:FindFirstChild("_UNITS") or workspace:FindFirstChild("Units")
     if not unitsFolder or type(posTable) ~= "table" then return nil end
     local targetVec = Vector3.new(posTable[1], posTable[2], posTable[3])
-    local closestModel, bestDist = nil, maxDist or 5.0
+    local closestModel, bestDist = nil, maxDist or 5.5
     for _, unitModel in ipairs(unitsFolder:GetChildren()) do
-        local owner = unitModel:FindFirstChild("Owner") or unitModel:FindFirstChild("_stats")
-        if not owner or tostring(owner.Value):find(LocalPlayer.Name) then
+        if isOwnedByLocalPlayer(unitModel) then
             local dist = (unitModel:GetPivot().Position - targetVec).Magnitude
             if dist <= bestDist then
                 bestDist = dist
@@ -1596,12 +1825,10 @@ local function runRecordedPlayback()
 
     if step.Action == "Place" and Config.AutoPlace then
         local spawnRemote = c2s:FindFirstChild("spawn_unit") or c2s:FindFirstChild("request_spawn_unit")
-        if spawnRemote then
-            local cf = deserializeCFrame(step.CFrame)
-            if invokeSpawnUnitSafe(spawnRemote, step.UnitUUID, cf) then
-                updateMacroStatus("Played Step " .. PlaybackStepIndex .. "/" .. #RecordedActions .. " (Placed)")
-                PlaybackStepIndex += 1
-            end
+        local cf = deserializeCFrame(step.CFrame)
+        if invokeSpawnUnitVerified(spawnRemote, step.UnitUUID, cf) then
+            updateMacroStatus("Played Step " .. PlaybackStepIndex .. "/" .. #RecordedActions .. " (Placed)")
+            PlaybackStepIndex += 1
         end
     elseif step.Action == "Upgrade" and Config.AutoUpgrade then
         if getCurrentWave() > Config.MaxUpgradeWave then
@@ -1635,6 +1862,8 @@ local function runRecordedPlayback()
     end
 end
 
+local placementAttemptSeed = 0
+
 local function runSmartPathPlacement()
     if not isInstanceAlive() then return end
     local c2s = getEndpoints()
@@ -1645,46 +1874,44 @@ local function runSmartPathPlacement()
 
     if Config.AutoPlace then
         local spawnRemote = c2s:FindFirstChild("spawn_unit") or c2s:FindFirstChild("request_spawn_unit")
-        if #cachedEquippedUnits == 0 or (os.clock() - lastUnitScanTime) > 5 then
-            cachedEquippedUnits = getEquippedUnitsInfo()
-            lastUnitScanTime = os.clock()
-        end
+        local equippedUnits = getEquippedUnitsInfo()
+        local waypoints, pathSource = getActiveMapWaypoints()
 
-        local waypoints = getMapPathWaypoints()
+        for slotIdx, unitInfo in ipairs(equippedUnits) do
+            if not isInstanceAlive() or not Config.MacroEnabled then return end
+            local uuid = unitInfo.uuid
+            smartPlacedCounts[uuid] = smartPlacedCounts[uuid] or 0
 
-        if not spawnRemote then
-            updateMacroStatus("spawn_unit remote not found")
-        elseif #cachedEquippedUnits == 0 then
-            updateMacroStatus("No equipped unit UUIDs detected yet")
-        elseif not waypoints or #waypoints < 2 then
-            updateMacroStatus("Scanning map path waypoints...")
-        else
-            for slotIdx, unitInfo in ipairs(cachedEquippedUnits) do
-                if not isInstanceAlive() or not Config.MacroEnabled then return end
-                local uuid = unitInfo.uuid
-                smartPlacedCounts[uuid] = smartPlacedCounts[uuid] or 0
+            if smartPlacedCounts[uuid] < Config.MaxUnitsPerSlot then
+                placementAttemptSeed += 1
+                local spawnCFrame, placedOnCliff = getCFrameAtPathPercentage(
+                    waypoints,
+                    Config.PathPercent,
+                    placementAttemptSeed,
+                    unitInfo.isHill
+                )
 
-                if smartPlacedCounts[uuid] < Config.MaxUnitsPerSlot then
-                    local copyNum = smartPlacedCounts[uuid] + 1
-                    local spawnCFrame, placedOnCliff = getCFrameAtPathPercentage(
-                        waypoints,
+                updateMacroStatus(string.format(
+                    "%s | %d%% Slot %d (%d/%d)...",
+                    pathSource,
+                    Config.PathPercent,
+                    slotIdx,
+                    smartPlacedCounts[uuid],
+                    Config.MaxUnitsPerSlot
+                ))
+
+                if invokeSpawnUnitVerified(spawnRemote, unitInfo, spawnCFrame) then
+                    smartPlacedCounts[uuid] += 1
+                    updateMacroStatus(string.format(
+                        "Placed at %d%% (%s) — Slot %d (%d/%d) [%s]",
                         Config.PathPercent,
-                        slotIdx + smartPlacedCounts[uuid],
-                        unitInfo.isHill
-                    )
-
-                    if invokeSpawnUnitSafe(spawnRemote, uuid, spawnCFrame) then
-                        smartPlacedCounts[uuid] = copyNum
-                        updateMacroStatus(string.format(
-                            "Smart Path %d%% — Slot %d (%d/%d) [%s]",
-                            Config.PathPercent,
-                            slotIdx,
-                            copyNum,
-                            Config.MaxUnitsPerSlot,
-                            placedOnCliff and "Cliff" or "Ground"
-                        ))
-                        task.wait(0.35)
-                    end
+                        pathSource,
+                        slotIdx,
+                        smartPlacedCounts[uuid],
+                        Config.MaxUnitsPerSlot,
+                        placedOnCliff and "Cliff" or "Ground"
+                    ))
+                    task.wait(0.25)
                 end
             end
         end
@@ -1696,13 +1923,12 @@ local function runSmartPathPlacement()
         if upgradeRemote and unitsFolder then
             for _, unitModel in ipairs(unitsFolder:GetChildren()) do
                 if not isInstanceAlive() or not Config.MacroEnabled then return end
-                local owner = unitModel:FindFirstChild("Owner") or unitModel:FindFirstChild("_stats")
-                if owner and tostring(owner.Value):find(LocalPlayer.Name) then
+                if isOwnedByLocalPlayer(unitModel) then
                     pcall(function()
                         if upgradeRemote:IsA("RemoteFunction") then upgradeRemote:InvokeServer(unitModel)
                         elseif upgradeRemote:IsA("RemoteEvent") then upgradeRemote:FireServer(unitModel) end
                     end)
-                    task.wait(0.2)
+                    task.wait(0.15)
                 end
             end
         end
@@ -1741,6 +1967,7 @@ local function checkReplayScreen()
 
                 if Config.AutoReplay then
                     smartPlacedCounts = {}
+                    cachedMapWaypoints = nil
                     PlaybackStepIndex = 1
                     PlaybackStartTime = 0
                     MatchStartTime = os.clock()
@@ -1773,7 +2000,7 @@ local function runMatchLoop()
     end
 end
 
--- Live 1-second ticker for the Red/Green Recording Timer
+-- Live ticker for the Red/Green Recording Timer
 task.spawn(function()
     while isInstanceAlive() do
         if isRecording then
@@ -1790,9 +2017,9 @@ local Rayfield = loadstring(game:HttpGet("https://sirius.menu/rayfield"))()
 if not isInstanceAlive() then return end
 
 local Window = Rayfield:CreateWindow({
-    Name = "Anime Adventures | Unified Hub (v3.0)",
-    LoadingTitle = "Anime Adventures Suite v3.0",
-    LoadingSubtitle = "Clean Macro Recorder • Smart Path Fix • Sustained Pod TP",
+    Name = "Anime Adventures | Unified Hub (v3.3)",
+    LoadingTitle = "Anime Adventures Suite v3.3",
+    LoadingSubtitle = "All-Map Universal Smart Path • Auto-Upgrade • Clean Macro",
     ConfigurationSaving = {
         Enabled = true,
         FolderName = "AA_Unified_Hub",
@@ -2059,7 +2286,6 @@ LobbyTab:CreateDropdown({
 -- ============================================================================
 local MacroTab = Window:CreateTab("Macro & Farming", 4483362458)
 
--- SECTION 1: PLAY MACRO AREA
 MacroTab:CreateSection("1. Play Macro & Auto-Farm")
 
 MacroStatusLabel = MacroTab:CreateLabel("Status: Ready")
@@ -2082,7 +2308,7 @@ PlayMacroToggleRef = MacroTab:CreateToggle({
             PlaybackStepIndex = 1
             PlaybackStartTime = 0
             smartPlacedCounts = {}
-            cachedEquippedUnits = {}
+            cachedMapWaypoints = nil
             MatchStartTime = os.clock()
             updateMacroStatus("Playing (" .. Config.MacroMode .. ")")
         else
@@ -2093,7 +2319,7 @@ PlayMacroToggleRef = MacroTab:CreateToggle({
 
 MacroTab:CreateDropdown({
     Name = "Playback Mode",
-    Options = {"Auto (JSON -> Path)", "Smart Path %", "Recorded JSON"},
+    Options = {"Smart Path %", "Auto (JSON -> Path)", "Recorded JSON"},
     CurrentOption = {Config.MacroMode},
     MultipleOptions = false,
     Flag = "MacroMode",
@@ -2109,7 +2335,6 @@ MacroTab:CreateToggle({
     Callback = function(Value) Config.AutoReplay = Value end
 })
 
--- SECTION 2: RECORD MACRO (RED / GREEN + MINUTES TIMER) & JSON FILES
 MacroTab:CreateSection("2. Record Macro & Files")
 
 RecordIndicatorLabel = MacroTab:CreateLabel("🔴 RECORDING: OFF  |  Last Length: 00:00 (0.00 min)  |  Saved Steps: 0")
@@ -2170,7 +2395,6 @@ MacroTab:CreateButton({
     end
 })
 
--- SECTION 3: SMART PATH AUTO-PLACE & UPGRADE SETTINGS
 MacroTab:CreateSection("3. Smart Path Auto-Place & Upgrade")
 
 MacroTab:CreateSlider({
