@@ -1,7 +1,7 @@
 -- ============================================================================
--- ANIME ADVENTURES: UNIFIED RAYFIELD HUB (v1.8)
--- Fixes: Summer Event Lobby Portal Floor-Pad TP + Find Match / Play Here +
---        Auto Numeric Captcha Solver during Find Match + Re-Queue Retry
+-- ANIME ADVENTURES: UNIFIED RAYFIELD HUB (v1.9)
+-- Fixes: Exact Summer Event TouchTransmitter Pod TP + Physical Nudge,
+--        Mandatory Find Match -> Captcha Solve -> Re-Click Find Match Loop
 -- ============================================================================
 
 local Players = game:GetService("Players")
@@ -251,10 +251,9 @@ local function typeDigits(box, code)
 end
 
 -- ============================================================================
--- 4. NUMERIC AUTO-CAPTCHA SOLVER (TRIGGERS ON "FIND MATCH" POPUP)
+-- 4. NUMERIC AUTO-CAPTCHA SOLVER (TRIGGERS ON EVERY "FIND MATCH")
 -- ============================================================================
 local solvingCaptcha = false
-local lastCaptchaSolvedAt = 0
 local CaptchaStatusLabel = nil
 
 local function updateCaptchaStatus(text)
@@ -285,7 +284,7 @@ local function findVisibleCaptchaModal()
 end
 
 local function solveNumericCaptcha(modal)
-    if not Config.AutoCaptcha or solvingCaptcha or not modal then return end
+    if not Config.AutoCaptcha or solvingCaptcha or not modal then return false end
     solvingCaptcha = true
     updateCaptchaStatus("Detected — Solving...")
 
@@ -325,13 +324,14 @@ local function solveNumericCaptcha(modal)
         fullCode = assembled
     end
 
+    local solved = false
     if fullCode and inputBox then
         typeDigits(inputBox, fullCode)
         task.wait(0.25)
         if submitBtn then
             clickGuiButton(submitBtn)
         end
-        lastCaptchaSolvedAt = os.clock()
+        solved = true
         updateCaptchaStatus("Solved (" .. fullCode .. ")")
 
         if Config.NotifyCaptcha then
@@ -359,8 +359,21 @@ local function solveNumericCaptcha(modal)
         end
     end
 
-    task.wait(0.8)
+    task.wait(0.7)
     solvingCaptcha = false
+    return solved
+end
+
+local function waitForAndSolveCaptcha(maxWaitSeconds)
+    local deadline = os.clock() + (maxWaitSeconds or 2.5)
+    while os.clock() < deadline do
+        local modal = findVisibleCaptchaModal()
+        if modal then
+            return solveNumericCaptcha(modal)
+        end
+        task.wait(0.15)
+    end
+    return false
 end
 
 local function initCaptchaWatcher()
@@ -385,7 +398,7 @@ local function initCaptchaWatcher()
                     solveNumericCaptcha(modal)
                 end
             end
-            task.wait(0.4)
+            task.wait(0.35)
         end
     end)
 end
@@ -404,15 +417,33 @@ local function isAnyEventActive()
 end
 
 local function teleportToPart(targetPart)
+    if not targetPart then return end
     local character = LocalPlayer.Character or LocalPlayer.CharacterAdded:Wait()
     local hrp = character:WaitForChild("HumanoidRootPart")
-    hrp.CFrame = targetPart.CFrame + Vector3.new(0, 3, 0)
-    if firetouchinterest then
+    local humanoid = character:FindFirstChildOfClass("Humanoid")
+
+    -- Drop directly onto the center of the touch pad so physics Touched triggers reliably
+    hrp.AssemblyLinearVelocity = Vector3.zero
+    hrp.CFrame = CFrame.new(targetPart.Position + Vector3.new(0, 1.35, 0))
+
+    -- Physical micro-nudge so Roblox registers pad contact even if character was stationary
+    if humanoid then
         pcall(function()
-            firetouchinterest(hrp, targetPart, 0)
-            task.wait(0.05)
-            firetouchinterest(hrp, targetPart, 1)
+            humanoid:MoveTo(targetPart.Position + Vector3.new(0.8, 0, 0.8))
         end)
+    end
+
+    if firetouchinterest then
+        local bodyParts = { hrp, character:FindFirstChild("LowerTorso"), character:FindFirstChild("Torso") }
+        for _, bp in ipairs(bodyParts) do
+            if bp and bp:IsA("BasePart") then
+                pcall(function()
+                    firetouchinterest(bp, targetPart, 0)
+                    task.wait(0.05)
+                    firetouchinterest(bp, targetPart, 1)
+                end)
+            end
+        end
     end
 end
 
@@ -485,7 +516,7 @@ local function runLobbyLoop()
 end
 
 -- ============================================================================
--- 5B. EVENTS ENGINE: SUMMER EVENT PORTAL TP + FIND MATCH / PLAY HERE + CAPTCHA
+-- 5B. EVENTS ENGINE: SUMMER EVENT TOUCH-PAD TP + FIND MATCH + CAPTCHA LOOP
 -- ============================================================================
 local EventStatusLabel = nil
 
@@ -501,22 +532,30 @@ local function resolveFloorTriggerPart(containerOrPart)
     if not containerOrPart then return nil end
     local rootModel = containerOrPart:IsA("Model") and containerOrPart or containerOrPart:FindFirstAncestorWhichIsA("Model")
     if rootModel then
-        local bestPad = nil
+        local touchPad = nil
+        local namedPad = nil
         local lowestY = math.huge
+
         for _, part in ipairs(rootModel:GetDescendants()) do
             if part:IsA("BasePart") then
                 local n = part.Name:lower()
-                if part:FindFirstChildWhichIsA("TouchTransmitter") or part:FindFirstChildWhichIsA("ProximityPrompt")
-                    or n:find("pad") or n:find("trigger") or n:find("hitbox") or n:find("teleport") or n:find("entrance") then
-                    return part
+                if part:FindFirstChildWhichIsA("TouchTransmitter") then
+                    touchPad = part
+                    break
+                end
+                if n:find("pad") or n:find("trigger") or n:find("hitbox") or n:find("teleport") or n:find("entrance") or n:find("ring") then
+                    namedPad = part
                 end
                 if part.Position.Y < lowestY then
                     lowestY = part.Position.Y
-                    bestPad = part
+                    if not namedPad then
+                        namedPad = part
+                    end
                 end
             end
         end
-        if bestPad then return bestPad end
+        if touchPad then return touchPad end
+        if namedPad then return namedPad end
     end
     return containerOrPart:IsA("BasePart") and containerOrPart or nil
 end
@@ -563,8 +602,7 @@ local function findLobbyPortalByKeywords(keywords, preferNight)
             elseif obj:IsA("Model") then
                 rawAnchor = obj.PrimaryPart or obj:FindFirstChildWhichIsA("BasePart", true)
             elseif obj:IsA("TextLabel") or obj:IsA("ProximityPrompt") then
-                local container = obj:FindFirstAncestorWhichIsA("Model") or obj:FindFirstAncestorWhichIsA("BasePart")
-                rawAnchor = container
+                rawAnchor = obj:FindFirstAncestorWhichIsA("Model") or obj:FindFirstAncestorWhichIsA("BasePart")
             end
 
             local floorPart = resolveFloorTriggerPart(rawAnchor)
@@ -573,8 +611,10 @@ local function findLobbyPortalByKeywords(keywords, preferNight)
                 if textContext:find("summer hunt") or textContext:find("summer event") or textContext:find("portal") or textContext:find("entrance") then
                     score += 8
                 end
-                if floorPart:FindFirstChildWhichIsA("TouchTransmitter") or floorPart:FindFirstChildWhichIsA("ProximityPrompt") then
-                    score += 6
+                if floorPart:FindFirstChildWhichIsA("TouchTransmitter") then
+                    score += 15
+                elseif floorPart:FindFirstChildWhichIsA("ProximityPrompt") then
+                    score += 10
                 end
                 if preferNight ~= nil then
                     if preferNight == true and textContext:find("night") then
@@ -636,6 +676,30 @@ local function teleportAndTriggerPortal(portalPart)
     end
 end
 
+local function triggerFindMatchWithCaptcha(eventLabel)
+    if not clickPortalPromptChoice("find match") then
+        return false
+    end
+
+    updateEventStatus(eventLabel .. " — Clicked 'Find Match', checking captcha...")
+    local solvedCaptcha = waitForAndSolveCaptcha(2.5)
+
+    -- Every Find Match can require captcha before actually entering matchmaking; re-click if prompt is still open
+    if solvedCaptcha then
+        task.wait(0.5)
+        if isPortalPromptVisible() then
+            clickPortalPromptChoice("find match")
+            updateEventStatus(eventLabel .. " — Captcha solved, re-clicked 'Find Match'")
+        else
+            updateEventStatus(eventLabel .. " — Captcha solved, searching for match...")
+        end
+    else
+        updateEventStatus(eventLabel .. " — Searching for match...")
+    end
+
+    return true
+end
+
 local function executePortalQueueMode(eventLabel, queueMode, levelIdentifier)
     if queueMode == "Play Here" then
         if clickPortalPromptChoice("play here") then
@@ -643,33 +707,11 @@ local function executePortalQueueMode(eventLabel, queueMode, levelIdentifier)
             return true
         end
     elseif queueMode == "Find Match" then
-        if clickPortalPromptChoice("find match") then
-            updateEventStatus(eventLabel .. " — Clicked 'Find Match' (Checking Captcha...)")
-            task.wait(0.8)
-            local modal = findVisibleCaptchaModal()
-            if modal then
-                solveNumericCaptcha(modal)
-                task.wait(0.6)
-                -- Re-click Find Match if solving the captcha dismissed the prompt
-                if isPortalPromptVisible() then
-                    clickPortalPromptChoice("find match")
-                end
-            end
-            updateEventStatus(eventLabel .. " — Queuing via 'Find Match'...")
+        if triggerFindMatchWithCaptcha(eventLabel) then
             return true
         end
     elseif queueMode == "Find Match -> Play Here" then
-        if clickPortalPromptChoice("find match") then
-            updateEventStatus(eventLabel .. " — 'Find Match' (Checking Captcha...)")
-            task.wait(0.8)
-            local modal = findVisibleCaptchaModal()
-            if modal then
-                solveNumericCaptcha(modal)
-                task.wait(0.6)
-                if isPortalPromptVisible() then
-                    clickPortalPromptChoice("find match")
-                end
-            end
+        if triggerFindMatchWithCaptcha(eventLabel) then
             updateEventStatus(eventLabel .. " — Waiting " .. Config.QueueFallbackDelay .. "s before 'Play Here'")
             task.wait(Config.QueueFallbackDelay)
             if isPortalPromptVisible() and clickPortalPromptChoice("play here") then
@@ -832,10 +874,10 @@ local function teleportToSummerPortalNow()
     local portal = findLobbyPortalByKeywords({"summer hunt", "summer event", "summer_hunt", "summer"}, nil)
     if portal then
         teleportAndTriggerPortal(portal)
-        updateEventStatus("Summer Event — Teleported to Portal (" .. portal.Name .. ")")
+        updateEventStatus("Summer Event — Touched Pad (" .. portal.Name .. ")")
         return true
     end
-    updateEventStatus("Summer Event — Portal not found (Are you in Lobby?)")
+    updateEventStatus("Summer Event — Pad not found in Lobby")
     return false
 end
 
@@ -849,10 +891,10 @@ local function teleportToMistyPortalNow()
     local portal = findLobbyPortalByKeywords({"misty village", "mist village", "misty", "mist_village"}, preferNight)
     if portal then
         teleportAndTriggerPortal(portal)
-        updateEventStatus("Misty Village — Teleported to Portal")
+        updateEventStatus("Misty Village — Touched Pad")
         return true
     end
-    updateEventStatus("Misty Village — Portal not found in Lobby")
+    updateEventStatus("Misty Village — Pad not found in Lobby")
     return false
 end
 
@@ -860,10 +902,10 @@ local function teleportToMansionPortalNow()
     local portal = findLobbyPortalByKeywords({"infinity mansion", "mansion", "infinity_mansion"}, nil)
     if portal then
         teleportAndTriggerPortal(portal)
-        updateEventStatus("Infinity Mansion — Teleported to Portal")
+        updateEventStatus("Infinity Mansion — Touched Pad")
         return true
     end
-    updateEventStatus("Infinity Mansion — Portal not found in Lobby")
+    updateEventStatus("Infinity Mansion — Pad not found in Lobby")
     return false
 end
 
@@ -880,11 +922,11 @@ local function runEventsLoop()
                 if not inMatch then
                     if isPortalPromptVisible() then
                         executePortalQueueMode("Summer Event", Config.SummerQueueMode, "summer_hunt")
-                        task.wait(3.0)
+                        task.wait(2.5)
                     elseif teleportToSummerPortalNow() then
-                        task.wait(0.9)
+                        task.wait(0.85)
                         executePortalQueueMode("Summer Event", Config.SummerQueueMode, "summer_hunt")
-                        task.wait(3.0)
+                        task.wait(2.5)
                     end
                 else
                     handleSummerWaveCards()
@@ -894,11 +936,11 @@ local function runEventsLoop()
                 if not inMatch then
                     if isPortalPromptVisible() then
                         executePortalQueueMode("Misty Village", Config.MistyQueueMode, "misty_village")
-                        task.wait(3.0)
+                        task.wait(2.5)
                     elseif teleportToMistyPortalNow() then
-                        task.wait(0.9)
+                        task.wait(0.85)
                         executePortalQueueMode("Misty Village", Config.MistyQueueMode, "misty_village")
-                        task.wait(3.0)
+                        task.wait(2.5)
                     end
                 end
 
@@ -906,11 +948,11 @@ local function runEventsLoop()
                 if not inMatch then
                     if isPortalPromptVisible() then
                         executePortalQueueMode("Infinity Mansion", Config.MansionQueueMode, "infinity_mansion")
-                        task.wait(3.0)
+                        task.wait(2.5)
                     elseif teleportToMansionPortalNow() then
-                        task.wait(0.9)
+                        task.wait(0.85)
                         executePortalQueueMode("Infinity Mansion", Config.MansionQueueMode, "infinity_mansion")
-                        task.wait(3.0)
+                        task.wait(2.5)
                     end
                 end
 
@@ -921,7 +963,7 @@ local function runEventsLoop()
                 end
             end
         end
-        task.wait(1.5)
+        task.wait(1.2)
     end
 end
 
@@ -1466,9 +1508,9 @@ end
 local Rayfield = loadstring(game:HttpGet("https://sirius.menu/rayfield"))()
 
 local Window = Rayfield:CreateWindow({
-    Name = "Anime Adventures | Unified Hub (v1.8)",
-    LoadingTitle = "Anime Adventures Suite v1.8",
-    LoadingSubtitle = "Summer Event TP + Find Match/Play Here + Captcha • Smart Path • Webhook",
+    Name = "Anime Adventures | Unified Hub (v1.9)",
+    LoadingTitle = "Anime Adventures Suite v1.9",
+    LoadingSubtitle = "Summer Event Pod Touch + Find Match + Captcha • Smart Path • Webhook",
     ConfigurationSaving = {
         Enabled = true,
         FolderName = "AA_Unified_Hub",
@@ -1482,7 +1524,7 @@ local EventsTab = Window:CreateTab("Events (Summer / 3x)", 4483362458)
 
 EventStatusLabel = EventsTab:CreateLabel("Event Status: Idle")
 
-EventsTab:CreateSection("1. Summer Event (Summer Hunt — Find Match / Play Here + Captcha)")
+EventsTab:CreateSection("1. Summer Event (Summer Hunt — Touch Pad + Find Match + Captcha)")
 
 EventsTab:CreateToggle({
     Name = "Auto-TP & Farm Summer Event",
@@ -1512,10 +1554,10 @@ EventsTab:CreateDropdown({
 })
 
 EventsTab:CreateButton({
-    Name = "TP to Summer Event Portal & Queue Now",
+    Name = "TP to Summer Event Pad & Find Match Now",
     Callback = function()
         if teleportToSummerPortalNow() then
-            task.wait(0.8)
+            task.wait(0.85)
             executePortalQueueMode("Summer Event", Config.SummerQueueMode, "summer_hunt")
         end
     end
@@ -1585,7 +1627,7 @@ EventsTab:CreateButton({
     Name = "TP to Misty Village Portal Now",
     Callback = function()
         if teleportToMistyPortalNow() then
-            task.wait(0.8)
+            task.wait(0.85)
             executePortalQueueMode("Misty Village", Config.MistyQueueMode, "misty_village")
         end
     end
@@ -1624,7 +1666,7 @@ EventsTab:CreateButton({
     Name = "TP to Infinity Mansion Now",
     Callback = function()
         if teleportToMansionPortalNow() then
-            task.wait(0.8)
+            task.wait(0.85)
             executePortalQueueMode("Infinity Mansion", Config.MansionQueueMode, "infinity_mansion")
         end
     end
