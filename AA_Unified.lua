@@ -1,10 +1,9 @@
 -- ============================================================================
--- ANIME ADVENTURES: UNIFIED RAYFIELD HUB (v2.6)
--- Fixes in v2.6:
---   • Sustained Heartbeat CFrame + TouchTransmitter trigger on enel_ship._summereventp
---     so the lobby server never rubber-bands your character back
---   • Automatically teleports on startup if "Auto-TP & Farm Summer Event" was saved ON
---     (no more turning the switch OFF and ON manually after rejoin)
+-- ANIME ADVENTURES: UNIFIED RAYFIELD HUB (v2.7)
+-- Fixes in v2.7:
+--   • Strict PlaceId == 8304191830 check in isInLobby() so lobby teleports NEVER
+--     fire inside a base-defense match map
+--   • Removed void coordinate fallback outside the main summon/spin lobby
 -- ============================================================================
 
 local env = (getgenv and getgenv()) or _G
@@ -293,24 +292,25 @@ local function sendDiscordWebhook(title, description, colorDecimal, fields, ping
 end
 
 -- ============================================================================
--- 3. INPUT, PLACE DETECTION & GUI HELPERS
+-- 3. INPUT, STRICT PLACE DETECTION & GUI HELPERS
 -- ============================================================================
 local function isInLobby()
-    if game.PlaceId == LOBBY_PLACE_ID then
-        return true
+    -- Strictly true ONLY in the main spin/summon lobby PlaceId (8304191830)
+    -- Never true inside any base-defense match stage
+    if game.PlaceId ~= LOBBY_PLACE_ID then
+        return false
     end
-    if workspace:FindFirstChild("enel_ship") or workspace:FindFirstChild("_LOBBIES") or PlayerGui:FindFirstChild("LeftUI_test") then
-        return true
+    if PlayerGui:FindFirstChild("Waves", true) then
+        return false
     end
-    return false
+    return true
 end
 
 local function isInActiveMatch()
-    if isInLobby() then
+    if game.PlaceId == LOBBY_PLACE_ID then
         return false
     end
-    local wavesGui = PlayerGui:FindFirstChild("Waves", true)
-    return (wavesGui ~= nil) or (workspace:FindFirstChild("_MAP") ~= nil)
+    return true
 end
 
 local function isGuiActuallyVisible(guiObj)
@@ -545,12 +545,13 @@ local function isAnyEventActive()
     return Config.SummerEnabled or Config.MistyEnabled or Config.MansionEnabled or Config.AutoInventoryPortal
 end
 
--- Sustained Heartbeat Teleport + TouchTransmitter activation so lobby server never rubber-bands
 local function teleportToCFrameSustained(targetCFrame, touchRoot)
-    if not isInstanceAlive() then return false end
+    -- Safety guard: never teleport character if not in the main summon/spin lobby
+    if not isInstanceAlive() or not isInLobby() then return false end
+
     local character = LocalPlayer.Character or LocalPlayer.CharacterAdded:Wait()
     local hrp = character and (character:FindFirstChild("HumanoidRootPart") or character:WaitForChild("HumanoidRootPart", 5))
-    if not hrp then return false end
+    if not hrp or not isInLobby() then return false end
 
     local humanoid = character:FindFirstChildOfClass("Humanoid")
     if humanoid then
@@ -560,7 +561,6 @@ local function teleportToCFrameSustained(targetCFrame, touchRoot)
         end)
     end
 
-    -- Collect all BaseParts with TouchInterest inside touchRoot
     local touchTargets = {}
     if touchRoot then
         if touchRoot:IsA("BasePart") then
@@ -573,9 +573,8 @@ local function teleportToCFrameSustained(targetCFrame, touchRoot)
         end
     end
 
-    -- Hold CFrame for 0.45s across Heartbeat frames so server replicates position cleanly
     local holdEnd = os.clock() + 0.45
-    while isInstanceAlive() and os.clock() < holdEnd do
+    while isInstanceAlive() and isInLobby() and os.clock() < holdEnd do
         if hrp and hrp.Parent then
             hrp.AssemblyLinearVelocity = Vector3.zero
             hrp.AssemblyAngularVelocity = Vector3.zero
@@ -584,13 +583,13 @@ local function teleportToCFrameSustained(targetCFrame, touchRoot)
         RunService.Heartbeat:Wait()
     end
 
-    if humanoid and humanoid.Parent then
+    if humanoid and humanoid.Parent and isInLobby() then
         pcall(function()
             humanoid:MoveTo(targetCFrame.Position + Vector3.new(0.5, 0, 0.5))
         end)
     end
 
-    if #touchTargets > 0 and firetouchinterest and hrp and hrp.Parent then
+    if #touchTargets > 0 and firetouchinterest and hrp and hrp.Parent and isInLobby() then
         for _, part in ipairs(touchTargets) do
             pcall(function()
                 firetouchinterest(hrp, part, 0)
@@ -604,12 +603,13 @@ local function teleportToCFrameSustained(targetCFrame, touchRoot)
 end
 
 local function teleportToPart(targetPart)
-    if not targetPart then return false end
+    if not targetPart or not isInLobby() then return false end
     local targetPos = targetPart:IsA("BasePart") and targetPart.Position or targetPart:GetPivot().Position
     return teleportToCFrameSustained(CFrame.new(targetPos + Vector3.new(0, 3.2, 0)), targetPart)
 end
 
 local function findTargetPod(zoneKeyword)
+    if not isInLobby() then return nil end
     local lobbyFolder = workspace:FindFirstChild("_LOBBIES") or workspace:FindFirstChild("Lobbies") or workspace
     local bestPod = nil
 
@@ -636,6 +636,7 @@ local function findTargetPod(zoneKeyword)
 end
 
 local function selectStageAndStart()
+    if not isInLobby() then return end
     local c2s = getEndpoints()
     if not c2s then return end
 
@@ -654,7 +655,7 @@ local function selectStageAndStart()
     end
 
     task.wait(1)
-    if not isInstanceAlive() then return end
+    if not isInstanceAlive() or not isInLobby() then return end
 
     if startRemote and startRemote:IsA("RemoteFunction") then
         pcall(function()
@@ -670,7 +671,7 @@ local function runLobbyLoop()
             if pod then
                 teleportToPart(pod)
                 task.wait(0.8)
-                if isInstanceAlive() then
+                if isInstanceAlive() and isInLobby() then
                     selectStageAndStart()
                 end
                 task.wait(5)
@@ -743,6 +744,7 @@ local function clickPortalPromptChoice(choiceText)
 end
 
 local function getSummerPodInstance()
+    if not isInLobby() then return nil end
     local enelShip = workspace:FindFirstChild("enel_ship")
     if enelShip then
         local pod = enelShip:FindFirstChild("_summereventp")
@@ -752,6 +754,7 @@ local function getSummerPodInstance()
 end
 
 local function isCharacterAtSummerPod(maxDist)
+    if not isInLobby() then return false end
     local char = LocalPlayer.Character
     local hrp = char and char:FindFirstChild("HumanoidRootPart")
     if not hrp then return false end
@@ -762,6 +765,11 @@ local function isCharacterAtSummerPod(maxDist)
 end
 
 local function teleportToSummerPortalNow()
+    if not isInLobby() then
+        updateEventStatus("In Defense Match — Lobby TP paused")
+        return false
+    end
+
     local summerPod = getSummerPodInstance()
     if summerPod then
         local ok = teleportToPart(summerPod)
@@ -771,19 +779,17 @@ local function teleportToSummerPortalNow()
         end
     end
 
-    if isInLobby() then
-        local ok = teleportToCFrameSustained(CFrame.new(SUMMER_POD_FALLBACK_POS + Vector3.new(0, 3.2, 0)), nil)
-        if ok then
-            updateEventStatus("Summer Event — TP'd to enel_ship coords")
-            return true
-        end
+    local ok = teleportToCFrameSustained(CFrame.new(SUMMER_POD_FALLBACK_POS + Vector3.new(0, 3.2, 0)), nil)
+    if ok then
+        updateEventStatus("Summer Event — TP'd to enel_ship coords")
+        return true
     end
 
-    updateEventStatus("Summer Event — Waiting for Lobby...")
     return false
 end
 
 local function teleportToMistyPortalNow()
+    if not isInLobby() then return false end
     for _, obj in ipairs(workspace:GetDescendants()) do
         if obj:IsA("BasePart") and (obj.Name:lower():find("misty") or obj.Name:lower():find("mist_village")) then
             teleportToPart(obj)
@@ -796,6 +802,7 @@ local function teleportToMistyPortalNow()
 end
 
 local function teleportToMansionPortalNow()
+    if not isInLobby() then return false end
     for _, obj in ipairs(workspace:GetDescendants()) do
         if obj:IsA("BasePart") and obj.Name:lower():find("mansion") then
             teleportToPart(obj)
@@ -832,7 +839,7 @@ local function triggerFindMatchWithCaptcha(eventLabel)
 end
 
 local function executePortalQueueMode(eventLabel, queueMode, levelIdentifier)
-    if not isInstanceAlive() then return false end
+    if not isInstanceAlive() or not isInLobby() then return false end
 
     if queueMode == "Play Here" then
         if clickPortalPromptChoice("play here") then
@@ -847,7 +854,7 @@ local function executePortalQueueMode(eventLabel, queueMode, levelIdentifier)
         if triggerFindMatchWithCaptcha(eventLabel) then
             updateEventStatus(eventLabel .. " — Waiting " .. Config.QueueFallbackDelay .. "s before 'Play Here'")
             task.wait(Config.QueueFallbackDelay)
-            if isInstanceAlive() and isPortalPromptVisible() and clickPortalPromptChoice("play here") then
+            if isInstanceAlive() and isInLobby() and isPortalPromptVisible() and clickPortalPromptChoice("play here") then
                 updateEventStatus(eventLabel .. " — Switched to 'Play Here'")
             end
             return true
@@ -867,21 +874,19 @@ local function executeSummerEventStep(forceImmediateTeleport)
 
     summerStepRunning = true
     local ok, err = pcall(function()
-        -- Always teleport immediately when forced (toggle turned ON) or if not yet standing at the pod
         if forceImmediateTeleport or not isCharacterAtSummerPod(14) then
             teleportToSummerPortalNow()
             task.wait(0.5)
         end
 
-        if not isInstanceAlive() or not Config.SummerEnabled then return end
+        if not isInstanceAlive() or not Config.SummerEnabled or not isInLobby() then return end
 
         if isPortalPromptVisible() then
             executePortalQueueMode("Summer Event", Config.SummerQueueMode, "summer_hunt")
         else
-            -- Re-touch pod once if prompt didn't open yet
             teleportToSummerPortalNow()
             task.wait(0.5)
-            if isPortalPromptVisible() then
+            if isInLobby() and isPortalPromptVisible() then
                 executePortalQueueMode("Summer Event", Config.SummerQueueMode, "summer_hunt")
             end
         end
@@ -893,7 +898,7 @@ local function executeSummerEventStep(forceImmediateTeleport)
 end
 
 local function openAndStartInventoryPortal()
-    if not isInstanceAlive() then return false end
+    if not isInstanceAlive() or not isInLobby() then return false end
     local targetKeywords = {}
     if Config.InventoryPortalType == "Explosion Mage Portal" then
         targetKeywords = { "explosion", "megumin", "crimson" }
@@ -1618,9 +1623,9 @@ local Rayfield = loadstring(game:HttpGet("https://sirius.menu/rayfield"))()
 if not isInstanceAlive() then return end
 
 local Window = Rayfield:CreateWindow({
-    Name = "Anime Adventures | Unified Hub (v2.6)",
-    LoadingTitle = "Anime Adventures Suite v2.6",
-    LoadingSubtitle = "Sustained Pod TP • Auto-Start Saved Toggle • Anti-Duplicate",
+    Name = "Anime Adventures | Unified Hub (v2.7)",
+    LoadingTitle = "Anime Adventures Suite v2.7",
+    LoadingSubtitle = "Strict PlaceId Lobby Lock • Sustained Pod TP • Crash Toggle",
     ConfigurationSaving = {
         Enabled = true,
         FolderName = "AA_Unified_Hub",
@@ -1648,8 +1653,12 @@ EventsTab:CreateToggle({
             Config.MansionEnabled = false
             Config.AutoInventoryPortal = false
             Config.LobbyEnabled = false
-            updateEventStatus("Summer Event Active — Teleporting to pod...")
-            task.spawn(executeSummerEventStep, true)
+            if isInLobby() then
+                updateEventStatus("Summer Event Active — Teleporting to pod...")
+                task.spawn(executeSummerEventStep, true)
+            else
+                updateEventStatus("In Defense Match — Auto-picking cards (Lobby TP paused)")
+            end
         else
             updateEventStatus("Summer Event Stopped")
         end
@@ -2173,7 +2182,6 @@ task.spawn(runMatchLoop)
 Rayfield:LoadConfiguration()
 loadMacroFromJSON(Config.SelectedMacroName)
 
--- Guarantee immediate execution if Rayfield loaded SummerEnabled = true from saved config
 task.delay(1.0, function()
     if isInstanceAlive() and Config.SummerEnabled and isInLobby() then
         executeSummerEventStep(true)
