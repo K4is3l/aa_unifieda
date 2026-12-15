@@ -1,10 +1,10 @@
 -- ============================================================================
--- ANIME ADVENTURES: UNIFIED RAYFIELD HUB (v2.5)
--- Fixes in v2.5:
---   • Fixed isInLobby() check (no longer fooled by lobby _MAP/_UNITS folders)
---   • Turning "Auto-TP & Farm Summer Event" ON immediately teleports to
---     workspace.enel_ship._summereventp (with exact F9 coordinate fallback)
---   • Automatically selects Find Match / Play Here & solves CaptchaWindow
+-- ANIME ADVENTURES: UNIFIED RAYFIELD HUB (v2.6)
+-- Fixes in v2.6:
+--   • Sustained Heartbeat CFrame + TouchTransmitter trigger on enel_ship._summereventp
+--     so the lobby server never rubber-bands your character back
+--   • Automatically teleports on startup if "Auto-TP & Farm Summer Event" was saved ON
+--     (no more turning the switch OFF and ON manually after rejoin)
 -- ============================================================================
 
 local env = (getgenv and getgenv()) or _G
@@ -16,6 +16,7 @@ end
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
 local HttpService = game:GetService("HttpService")
 local VirtualUser = game:GetService("VirtualUser")
 local VirtualInputManager = game:GetService("VirtualInputManager")
@@ -544,32 +545,58 @@ local function isAnyEventActive()
     return Config.SummerEnabled or Config.MistyEnabled or Config.MansionEnabled or Config.AutoInventoryPortal
 end
 
-local function teleportToCFrame(targetCFrame, touchPart)
+-- Sustained Heartbeat Teleport + TouchTransmitter activation so lobby server never rubber-bands
+local function teleportToCFrameSustained(targetCFrame, touchRoot)
     if not isInstanceAlive() then return false end
     local character = LocalPlayer.Character or LocalPlayer.CharacterAdded:Wait()
-    local hrp = character and character:FindFirstChild("HumanoidRootPart") or character:WaitForChild("HumanoidRootPart", 5)
+    local hrp = character and (character:FindFirstChild("HumanoidRootPart") or character:WaitForChild("HumanoidRootPart", 5))
     if not hrp then return false end
 
     local humanoid = character:FindFirstChildOfClass("Humanoid")
-    hrp.AssemblyLinearVelocity = Vector3.zero
-    hrp.CFrame = targetCFrame
-
     if humanoid then
         pcall(function()
-            humanoid:MoveTo(targetCFrame.Position + Vector3.new(0.4, 0, 0.4))
+            humanoid.Sit = false
+            humanoid:ChangeState(Enum.HumanoidStateType.GettingUp)
         end)
     end
 
-    if touchPart and firetouchinterest then
-        local bodyParts = { hrp, character:FindFirstChild("LowerTorso"), character:FindFirstChild("Torso") }
-        for _, bp in ipairs(bodyParts) do
-            if bp and bp:IsA("BasePart") then
-                pcall(function()
-                    firetouchinterest(bp, touchPart, 0)
-                    task.wait(0.05)
-                    firetouchinterest(bp, touchPart, 1)
-                end)
+    -- Collect all BaseParts with TouchInterest inside touchRoot
+    local touchTargets = {}
+    if touchRoot then
+        if touchRoot:IsA("BasePart") then
+            table.insert(touchTargets, touchRoot)
+        end
+        for _, desc in ipairs(touchRoot:GetDescendants()) do
+            if desc:IsA("BasePart") and (desc:FindFirstChildOfClass("TouchTransmitter") or desc.CanTouch) then
+                table.insert(touchTargets, desc)
             end
+        end
+    end
+
+    -- Hold CFrame for 0.45s across Heartbeat frames so server replicates position cleanly
+    local holdEnd = os.clock() + 0.45
+    while isInstanceAlive() and os.clock() < holdEnd do
+        if hrp and hrp.Parent then
+            hrp.AssemblyLinearVelocity = Vector3.zero
+            hrp.AssemblyAngularVelocity = Vector3.zero
+            hrp.CFrame = targetCFrame
+        end
+        RunService.Heartbeat:Wait()
+    end
+
+    if humanoid and humanoid.Parent then
+        pcall(function()
+            humanoid:MoveTo(targetCFrame.Position + Vector3.new(0.5, 0, 0.5))
+        end)
+    end
+
+    if #touchTargets > 0 and firetouchinterest and hrp and hrp.Parent then
+        for _, part in ipairs(touchTargets) do
+            pcall(function()
+                firetouchinterest(hrp, part, 0)
+                task.wait(0.03)
+                firetouchinterest(hrp, part, 1)
+            end)
         end
     end
 
@@ -578,7 +605,8 @@ end
 
 local function teleportToPart(targetPart)
     if not targetPart then return false end
-    return teleportToCFrame(CFrame.new(targetPart.Position + Vector3.new(0, 3.3, 0)), targetPart)
+    local targetPos = targetPart:IsA("BasePart") and targetPart.Position or targetPart:GetPivot().Position
+    return teleportToCFrameSustained(CFrame.new(targetPos + Vector3.new(0, 3.2, 0)), targetPart)
 end
 
 local function findTargetPod(zoneKeyword)
@@ -653,7 +681,7 @@ local function runLobbyLoop()
 end
 
 -- ============================================================================
--- 5B. EVENTS ENGINE: IMMEDIATE AUTO-TP TO enel_ship._summereventp + FARM LOOP
+-- 5B. EVENTS ENGINE: SUSTAINED AUTO-TP TO enel_ship._summereventp + FARM LOOP
 -- ============================================================================
 local EventStatusLabel = nil
 local summerStepRunning = false
@@ -714,12 +742,28 @@ local function clickPortalPromptChoice(choiceText)
     return false
 end
 
-local function teleportToSummerPortalNow()
-    -- 1. Primary: Exact path workspace.enel_ship._summereventp
+local function getSummerPodInstance()
     local enelShip = workspace:FindFirstChild("enel_ship")
-    local summerPod = (enelShip and enelShip:FindFirstChild("_summereventp")) or workspace:FindFirstChild("_summereventp", true)
+    if enelShip then
+        local pod = enelShip:FindFirstChild("_summereventp")
+        if pod then return pod end
+    end
+    return workspace:FindFirstChild("_summereventp", true)
+end
 
-    if summerPod and summerPod:IsA("BasePart") then
+local function isCharacterAtSummerPod(maxDist)
+    local char = LocalPlayer.Character
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    if not hrp then return false end
+
+    local pod = getSummerPodInstance()
+    local targetPos = pod and (pod:IsA("BasePart") and pod.Position or pod:GetPivot().Position) or SUMMER_POD_FALLBACK_POS
+    return (hrp.Position - targetPos).Magnitude <= (maxDist or 14)
+end
+
+local function teleportToSummerPortalNow()
+    local summerPod = getSummerPodInstance()
+    if summerPod then
         local ok = teleportToPart(summerPod)
         if ok then
             updateEventStatus("Summer Event — TP'd to enel_ship._summereventp")
@@ -727,23 +771,12 @@ local function teleportToSummerPortalNow()
         end
     end
 
-    -- 2. Secondary: Exact coordinates from F9 screenshot if part hasn't streamed in yet
     if isInLobby() then
-        local ok = teleportToCFrame(CFrame.new(SUMMER_POD_FALLBACK_POS), nil)
+        local ok = teleportToCFrameSustained(CFrame.new(SUMMER_POD_FALLBACK_POS + Vector3.new(0, 3.2, 0)), nil)
         if ok then
             updateEventStatus("Summer Event — TP'd to enel_ship coords")
             return true
         end
-    end
-
-    -- 3. Tertiary: HUD EventTeleport button
-    local leftUI = PlayerGui:FindFirstChild("LeftUI_test")
-    local buttons = leftUI and leftUI:FindFirstChild("Buttons")
-    local eventTpBtn = buttons and buttons:FindFirstChild("EventTeleport")
-    if eventTpBtn and eventTpBtn:IsA("GuiButton") and isGuiActuallyVisible(eventTpBtn) then
-        clickGuiButton(eventTpBtn)
-        updateEventStatus("Summer Event — Clicked HUD EventTeleport")
-        return true
     end
 
     updateEventStatus("Summer Event — Waiting for Lobby...")
@@ -827,17 +860,28 @@ local function executePortalQueueMode(eventLabel, queueMode, levelIdentifier)
     return false
 end
 
-local function executeSummerEventStep()
-    if not isInstanceAlive() or summerStepRunning or solvingCaptcha or not Config.SummerEnabled then return end
+local function executeSummerEventStep(forceImmediateTeleport)
+    if not isInstanceAlive() or solvingCaptcha or not Config.SummerEnabled then return end
     if not isInLobby() then return end
+    if summerStepRunning and not forceImmediateTeleport then return end
 
     summerStepRunning = true
     local ok, err = pcall(function()
+        -- Always teleport immediately when forced (toggle turned ON) or if not yet standing at the pod
+        if forceImmediateTeleport or not isCharacterAtSummerPod(14) then
+            teleportToSummerPortalNow()
+            task.wait(0.5)
+        end
+
+        if not isInstanceAlive() or not Config.SummerEnabled then return end
+
         if isPortalPromptVisible() then
             executePortalQueueMode("Summer Event", Config.SummerQueueMode, "summer_hunt")
-        elseif teleportToSummerPortalNow() then
-            task.wait(0.9)
-            if isInstanceAlive() and Config.SummerEnabled then
+        else
+            -- Re-touch pod once if prompt didn't open yet
+            teleportToSummerPortalNow()
+            task.wait(0.5)
+            if isPortalPromptVisible() then
                 executePortalQueueMode("Summer Event", Config.SummerQueueMode, "summer_hunt")
             end
         end
@@ -985,7 +1029,7 @@ local function runEventsLoop()
 
             if Config.SummerEnabled then
                 if inLobby then
-                    executeSummerEventStep()
+                    executeSummerEventStep(false)
                     task.wait(2.0)
                 else
                     handleSummerWaveCards()
@@ -1574,9 +1618,9 @@ local Rayfield = loadstring(game:HttpGet("https://sirius.menu/rayfield"))()
 if not isInstanceAlive() then return end
 
 local Window = Rayfield:CreateWindow({
-    Name = "Anime Adventures | Unified Hub (v2.5)",
-    LoadingTitle = "Anime Adventures Suite v2.5",
-    LoadingSubtitle = "Fixed Instant Summer Pod TP • Anti-Duplicate Guard • Crash Toggle",
+    Name = "Anime Adventures | Unified Hub (v2.6)",
+    LoadingTitle = "Anime Adventures Suite v2.6",
+    LoadingSubtitle = "Sustained Pod TP • Auto-Start Saved Toggle • Anti-Duplicate",
     ConfigurationSaving = {
         Enabled = true,
         FolderName = "AA_Unified_Hub",
@@ -1605,7 +1649,7 @@ EventsTab:CreateToggle({
             Config.AutoInventoryPortal = false
             Config.LobbyEnabled = false
             updateEventStatus("Summer Event Active — Teleporting to pod...")
-            task.spawn(executeSummerEventStep)
+            task.spawn(executeSummerEventStep, true)
         else
             updateEventStatus("Summer Event Stopped")
         end
@@ -2128,3 +2172,10 @@ task.spawn(runMatchLoop)
 
 Rayfield:LoadConfiguration()
 loadMacroFromJSON(Config.SelectedMacroName)
+
+-- Guarantee immediate execution if Rayfield loaded SummerEnabled = true from saved config
+task.delay(1.0, function()
+    if isInstanceAlive() and Config.SummerEnabled and isInLobby() then
+        executeSummerEventStep(true)
+    end
+end)
