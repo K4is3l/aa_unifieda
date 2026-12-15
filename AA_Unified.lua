@@ -1,7 +1,9 @@
 -- ============================================================================
--- ANIME ADVENTURES: UNIFIED RAYFIELD HUB (v1.9)
--- Fixes: Exact Summer Event TouchTransmitter Pod TP + Physical Nudge,
---        Mandatory Find Match -> Captcha Solve -> Re-Click Find Match Loop
+-- ANIME ADVENTURES: UNIFIED RAYFIELD HUB (v2.1)
+-- Hardcoded Exact Paths from F9 Console:
+--   • Pod: workspace.enel_ship._summereventp
+--   • Select Mode UI: PlayerGui.NotificationWindows.Popups (MatchmakingPrompt / Auto)
+--   • Captcha UI: PlayerGui.NotificationWindows.Popups.PopupTemplate.CaptchaWindow
 -- ============================================================================
 
 local Players = game:GetService("Players")
@@ -251,7 +253,7 @@ local function typeDigits(box, code)
 end
 
 -- ============================================================================
--- 4. NUMERIC AUTO-CAPTCHA SOLVER (TRIGGERS ON EVERY "FIND MATCH")
+-- 4. NUMERIC AUTO-CAPTCHA SOLVER (TARGETING NotificationWindows.Popups.CaptchaWindow)
 -- ============================================================================
 local solvingCaptcha = false
 local CaptchaStatusLabel = nil
@@ -264,15 +266,26 @@ local function updateCaptchaStatus(text)
     end
 end
 
+local function getNotificationPopupsFolder()
+    local nw = PlayerGui:FindFirstChild("NotificationWindows")
+    return nw and nw:FindFirstChild("Popups") or nil
+end
+
 local function findVisibleCaptchaModal()
+    -- 1. Direct lookup using exact F9 path: NotificationWindows.Popups...CaptchaWindow
+    local popups = getNotificationPopupsFolder()
+    if popups then
+        local captchaWin = popups:FindFirstChild("CaptchaWindow", true)
+        if captchaWin and isGuiActuallyVisible(captchaWin) then
+            return captchaWin
+        end
+    end
+
+    -- 2. Fallback text search
     for _, obj in ipairs(PlayerGui:GetDescendants()) do
         if obj:IsA("TextLabel") and isGuiActuallyVisible(obj) then
             local lower = obj.Text:lower()
-            if lower:find("enter this text")
-                or lower:find("enter matchmaking")
-                or lower:find("type the code")
-                or lower:find("captcha")
-                or lower:find("verification") then
+            if lower:find("enter this text") or lower:find("enter matchmaking") or lower:find("captcha") then
                 local modal = obj:FindFirstAncestorWhichIsA("Frame") or obj.Parent
                 if modal and isGuiActuallyVisible(modal) then
                     return modal
@@ -295,6 +308,15 @@ local function solveNumericCaptcha(modal)
     local inputBox = nil
     local submitBtn = nil
 
+    -- Direct lookup for ButtonHolder.Yes from F9 log
+    local buttonHolder = modal:FindFirstChild("ButtonHolder", true)
+    if buttonHolder then
+        local yesBtn = buttonHolder:FindFirstChild("Yes") or buttonHolder:FindFirstChildWhichIsA("GuiButton")
+        if yesBtn and isGuiActuallyVisible(yesBtn) then
+            submitBtn = yesBtn
+        end
+    end
+
     for _, obj in ipairs(modal:GetDescendants()) do
         if obj:IsA("TextLabel") and isGuiActuallyVisible(obj) then
             local clean = obj.Text:gsub("%s+", "")
@@ -305,9 +327,9 @@ local function solveNumericCaptcha(modal)
             end
         elseif obj:IsA("TextBox") and isGuiActuallyVisible(obj) then
             inputBox = obj
-        elseif obj:IsA("TextButton") and isGuiActuallyVisible(obj) then
-            local t = obj.Text:lower()
-            if t:find("submit") or t:find("confirm") or t:find("enter") or t:find("verify") then
+        elseif not submitBtn and obj:IsA("GuiButton") and isGuiActuallyVisible(obj) then
+            local t = (obj:IsA("TextButton") and obj.Text or obj.Name):lower()
+            if t:find("yes") or t:find("submit") or t:find("confirm") or t:find("enter") then
                 submitBtn = obj
             end
         end
@@ -346,12 +368,12 @@ local function solveNumericCaptcha(modal)
             )
         end
     else
-        updateCaptchaStatus("Failed to parse UI")
+        updateCaptchaStatus("Failed to parse CaptchaWindow")
         if Config.NotifyCaptcha then
             local mention = (Config.PingUserID ~= "") and ("<@" .. Config.PingUserID:gsub("%D", "") .. ">") or nil
             task.spawn(sendDiscordWebhook,
                 "Captcha Parse Failed",
-                "A matchmaking captcha appeared, but the digits or input box could not be read automatically.",
+                "CaptchaWindow appeared, but digits or TextBox could not be read.",
                 15158332,
                 { { name = "Action Required", value = "Manual input may be needed in-game.", inline = false } },
                 mention
@@ -365,7 +387,7 @@ local function solveNumericCaptcha(modal)
 end
 
 local function waitForAndSolveCaptcha(maxWaitSeconds)
-    local deadline = os.clock() + (maxWaitSeconds or 2.5)
+    local deadline = os.clock() + (maxWaitSeconds or 2.8)
     while os.clock() < deadline do
         local modal = findVisibleCaptchaModal()
         if modal then
@@ -377,19 +399,6 @@ local function waitForAndSolveCaptcha(maxWaitSeconds)
 end
 
 local function initCaptchaWatcher()
-    PlayerGui.DescendantAdded:Connect(function(obj)
-        if obj:IsA("TextLabel") then
-            local lower = obj.Text:lower()
-            if lower:find("enter this text") or lower:find("enter matchmaking") or lower:find("captcha") then
-                task.wait(0.15)
-                local modal = findVisibleCaptchaModal()
-                if modal then
-                    task.spawn(solveNumericCaptcha, modal)
-                end
-            end
-        end
-    end)
-
     task.spawn(function()
         while true do
             if Config.AutoCaptcha and not solvingCaptcha then
@@ -398,7 +407,7 @@ local function initCaptchaWatcher()
                     solveNumericCaptcha(modal)
                 end
             end
-            task.wait(0.35)
+            task.wait(0.3)
         end
     end)
 end
@@ -422,14 +431,13 @@ local function teleportToPart(targetPart)
     local hrp = character:WaitForChild("HumanoidRootPart")
     local humanoid = character:FindFirstChildOfClass("Humanoid")
 
-    -- Drop directly onto the center of the touch pad so physics Touched triggers reliably
     hrp.AssemblyLinearVelocity = Vector3.zero
-    hrp.CFrame = CFrame.new(targetPart.Position + Vector3.new(0, 1.35, 0))
+    -- Exact standing offset on enel_ship._summereventp from F9 log (Y + 3.3 studs)
+    hrp.CFrame = CFrame.new(targetPart.Position + Vector3.new(0, 3.3, 0))
 
-    -- Physical micro-nudge so Roblox registers pad contact even if character was stationary
     if humanoid then
         pcall(function()
-            humanoid:MoveTo(targetPart.Position + Vector3.new(0.8, 0, 0.8))
+            humanoid:MoveTo(targetPart.Position + Vector3.new(0.5, 3.3, 0.5))
         end)
     end
 
@@ -516,7 +524,7 @@ local function runLobbyLoop()
 end
 
 -- ============================================================================
--- 5B. EVENTS ENGINE: SUMMER EVENT TOUCH-PAD TP + FIND MATCH + CAPTCHA LOOP
+-- 5B. EVENTS ENGINE: EXACT enel_ship._summereventp + MatchmakingPrompt + Captcha
 -- ============================================================================
 local EventStatusLabel = nil
 
@@ -528,152 +536,101 @@ local function updateEventStatus(text)
     end
 end
 
-local function resolveFloorTriggerPart(containerOrPart)
-    if not containerOrPart then return nil end
-    local rootModel = containerOrPart:IsA("Model") and containerOrPart or containerOrPart:FindFirstAncestorWhichIsA("Model")
-    if rootModel then
-        local touchPad = nil
-        local namedPad = nil
-        local lowestY = math.huge
+-- Uses the exact F9 path: PlayerGui.NotificationWindows.Popups (MatchmakingPrompt & MatchmakingPromptAuto)
+local function getVisibleMatchmakingButtons()
+    local playHereBtn = nil
+    local findMatchBtn = nil
 
-        for _, part in ipairs(rootModel:GetDescendants()) do
-            if part:IsA("BasePart") then
-                local n = part.Name:lower()
-                if part:FindFirstChildWhichIsA("TouchTransmitter") then
-                    touchPad = part
-                    break
-                end
-                if n:find("pad") or n:find("trigger") or n:find("hitbox") or n:find("teleport") or n:find("entrance") or n:find("ring") then
-                    namedPad = part
-                end
-                if part.Position.Y < lowestY then
-                    lowestY = part.Position.Y
-                    if not namedPad then
-                        namedPad = part
+    local popups = getNotificationPopupsFolder()
+    if popups then
+        for _, inst in ipairs(popups:GetDescendants()) do
+            if inst:IsA("GuiButton") and isGuiActuallyVisible(inst) then
+                local n = inst.Name:lower()
+                local txt = (inst:IsA("TextButton") and inst.Text or ""):lower()
+                for _, child in ipairs(inst:GetDescendants()) do
+                    if child:IsA("TextLabel") and isGuiActuallyVisible(child) then
+                        txt = txt .. " " .. child.Text:lower()
                     end
                 end
-            end
-        end
-        if touchPad then return touchPad end
-        if namedPad then return namedPad end
-    end
-    return containerOrPart:IsA("BasePart") and containerOrPart or nil
-end
 
-local function findLobbyPortalByKeywords(keywords, preferNight)
-    local candidates = {}
-
-    for _, obj in ipairs(workspace:GetDescendants()) do
-        local lowerName = obj.Name:lower()
-        local matchedKeyword = false
-        local textContext = lowerName
-
-        for _, kw in ipairs(keywords) do
-            if lowerName:find(kw) then
-                matchedKeyword = true
-                break
-            end
-        end
-
-        if obj:IsA("TextLabel") and obj.Text ~= "" then
-            local t = obj.Text:lower()
-            textContext = textContext .. " " .. t
-            for _, kw in ipairs(keywords) do
-                if t:find(kw) then
-                    matchedKeyword = true
-                    break
+                if n:find("playsolo") or n:find("playhere") or txt:find("play here") or txt:find("play solo") then
+                    playHereBtn = inst
+                elseif n:find("matchmaking") or n:find("findmatch") or txt:find("find match") or txt:find("matchmaking") then
+                    findMatchBtn = inst
                 end
-            end
-        elseif obj:IsA("ProximityPrompt") then
-            local pt = (obj.ActionText .. " " .. obj.ObjectText):lower()
-            textContext = textContext .. " " .. pt
-            for _, kw in ipairs(keywords) do
-                if pt:find(kw) then
-                    matchedKeyword = true
-                    break
-                end
-            end
-        end
-
-        if matchedKeyword then
-            local rawAnchor = nil
-            if obj:IsA("BasePart") then
-                rawAnchor = obj
-            elseif obj:IsA("Model") then
-                rawAnchor = obj.PrimaryPart or obj:FindFirstChildWhichIsA("BasePart", true)
-            elseif obj:IsA("TextLabel") or obj:IsA("ProximityPrompt") then
-                rawAnchor = obj:FindFirstAncestorWhichIsA("Model") or obj:FindFirstAncestorWhichIsA("BasePart")
-            end
-
-            local floorPart = resolveFloorTriggerPart(rawAnchor)
-            if floorPart then
-                local score = 1
-                if textContext:find("summer hunt") or textContext:find("summer event") or textContext:find("portal") or textContext:find("entrance") then
-                    score += 8
-                end
-                if floorPart:FindFirstChildWhichIsA("TouchTransmitter") then
-                    score += 15
-                elseif floorPart:FindFirstChildWhichIsA("ProximityPrompt") then
-                    score += 10
-                end
-                if preferNight ~= nil then
-                    if preferNight == true and textContext:find("night") then
-                        score += 10
-                    elseif preferNight == false and textContext:find("day") then
-                        score += 10
-                    end
-                end
-                table.insert(candidates, { part = floorPart, score = score })
             end
         end
     end
 
-    if #candidates > 0 then
-        table.sort(candidates, function(a, b) return a.score > b.score end)
-        return candidates[1].part
-    end
-    return nil
-end
-
-local function clickPortalPromptChoice(choiceText)
-    local targetLower = choiceText:lower()
-    for _, obj in ipairs(PlayerGui:GetDescendants()) do
-        if (obj:IsA("TextButton") or obj:IsA("ImageButton")) and isGuiActuallyVisible(obj) then
-            local combined = obj:IsA("TextButton") and obj.Text:lower() or obj.Name:lower()
-            for _, child in ipairs(obj:GetDescendants()) do
-                if child:IsA("TextLabel") and isGuiActuallyVisible(child) then
-                    combined = combined .. " " .. child.Text:lower()
-                end
-            end
-            if combined:find(targetLower) then
-                clickGuiButton(obj)
-                return true
-            end
-        end
-    end
-    return false
+    return playHereBtn, findMatchBtn
 end
 
 local function isPortalPromptVisible()
-    for _, obj in ipairs(PlayerGui:GetDescendants()) do
-        if obj:IsA("TextLabel") and isGuiActuallyVisible(obj) then
-            local t = obj.Text:lower()
-            if t:find("play here") or t:find("find match") or t:find("summer hunt") then
-                return true
-            end
-        end
+    local playHereBtn, findMatchBtn = getVisibleMatchmakingButtons()
+    return (playHereBtn ~= nil) or (findMatchBtn ~= nil)
+end
+
+local function clickPortalPromptChoice(choiceText)
+    local playHereBtn, findMatchBtn = getVisibleMatchmakingButtons()
+    local target = choiceText:lower()
+
+    if target:find("play here") and playHereBtn then
+        clickGuiButton(playHereBtn)
+        return true
+    elseif target:find("find match") and findMatchBtn then
+        clickGuiButton(findMatchBtn)
+        return true
     end
     return false
 end
 
-local function teleportAndTriggerPortal(portalPart)
-    teleportToPart(portalPart)
-    local searchParent = portalPart.Parent or portalPart
-    for _, desc in ipairs(searchParent:GetDescendants()) do
-        if desc:IsA("ProximityPrompt") and fireproximityprompt then
-            pcall(fireproximityprompt, desc)
+local function teleportToSummerPortalNow()
+    -- 1. Exact path from F9 screenshot: Workspace.enel_ship._summereventp
+    local enelShip = workspace:FindFirstChild("enel_ship")
+    local summerPod = enelShip and enelShip:FindFirstChild("_summereventp") or workspace:FindFirstChild("_summereventp", true)
+
+    if summerPod and summerPod:IsA("BasePart") then
+        teleportToPart(summerPod)
+        updateEventStatus("Summer Event — TP'd to enel_ship._summereventp")
+        return true
+    end
+
+    -- 2. Fallback: Exact HUD EventTeleport button from F9 screenshot (LeftUI_test.Buttons.EventTeleport)
+    local leftUI = PlayerGui:FindFirstChild("LeftUI_test")
+    local buttons = leftUI and leftUI:FindFirstChild("Buttons")
+    local eventTpBtn = buttons and buttons:FindFirstChild("EventTeleport")
+    if eventTpBtn and eventTpBtn:IsA("GuiButton") and isGuiActuallyVisible(eventTpBtn) then
+        clickGuiButton(eventTpBtn)
+        updateEventStatus("Summer Event — Clicked HUD EventTeleport")
+        return true
+    end
+
+    updateEventStatus("Summer Event — _summereventp not found in Lobby")
+    return false
+end
+
+local function teleportToMistyPortalNow()
+    for _, obj in ipairs(workspace:GetDescendants()) do
+        if obj:IsA("BasePart") and (obj.Name:lower():find("misty") or obj.Name:lower():find("mist_village")) then
+            teleportToPart(obj)
+            updateEventStatus("Misty Village — TP'd to " .. obj.Name)
+            return true
         end
     end
+    updateEventStatus("Misty Village — Portal not found in Lobby")
+    return false
+end
+
+local function teleportToMansionPortalNow()
+    for _, obj in ipairs(workspace:GetDescendants()) do
+        if obj:IsA("BasePart") and obj.Name:lower():find("mansion") then
+            teleportToPart(obj)
+            updateEventStatus("Infinity Mansion — TP'd to " .. obj.Name)
+            return true
+        end
+    end
+    updateEventStatus("Infinity Mansion — Portal not found in Lobby")
+    return false
 end
 
 local function triggerFindMatchWithCaptcha(eventLabel)
@@ -681,17 +638,17 @@ local function triggerFindMatchWithCaptcha(eventLabel)
         return false
     end
 
-    updateEventStatus(eventLabel .. " — Clicked 'Find Match', checking captcha...")
-    local solvedCaptcha = waitForAndSolveCaptcha(2.5)
+    updateEventStatus(eventLabel .. " — Clicked 'Find Match', checking CaptchaWindow...")
+    local solvedCaptcha = waitForAndSolveCaptcha(2.8)
 
-    -- Every Find Match can require captcha before actually entering matchmaking; re-click if prompt is still open
+    -- Every Find Match triggers CaptchaWindow before matchmaking; re-click Find Match if prompt remains open
     if solvedCaptcha then
         task.wait(0.5)
         if isPortalPromptVisible() then
             clickPortalPromptChoice("find match")
             updateEventStatus(eventLabel .. " — Captcha solved, re-clicked 'Find Match'")
         else
-            updateEventStatus(eventLabel .. " — Captcha solved, searching for match...")
+            updateEventStatus(eventLabel .. " — Captcha solved, queuing...")
         end
     else
         updateEventStatus(eventLabel .. " — Searching for match...")
@@ -868,45 +825,6 @@ local function handleSummerWaveCards()
         updateEventStatus("Summer Hunt — Picked Wave Card (" .. Config.SummerCardStrategy .. ")")
         task.wait(1.5)
     end
-end
-
-local function teleportToSummerPortalNow()
-    local portal = findLobbyPortalByKeywords({"summer hunt", "summer event", "summer_hunt", "summer"}, nil)
-    if portal then
-        teleportAndTriggerPortal(portal)
-        updateEventStatus("Summer Event — Touched Pad (" .. portal.Name .. ")")
-        return true
-    end
-    updateEventStatus("Summer Event — Pad not found in Lobby")
-    return false
-end
-
-local function teleportToMistyPortalNow()
-    local preferNight = nil
-    if Config.MistyTimePriority == "Prioritize Night" or Config.MistyTimePriority == "Night Only" then
-        preferNight = true
-    elseif Config.MistyTimePriority == "Day Only" then
-        preferNight = false
-    end
-    local portal = findLobbyPortalByKeywords({"misty village", "mist village", "misty", "mist_village"}, preferNight)
-    if portal then
-        teleportAndTriggerPortal(portal)
-        updateEventStatus("Misty Village — Touched Pad")
-        return true
-    end
-    updateEventStatus("Misty Village — Pad not found in Lobby")
-    return false
-end
-
-local function teleportToMansionPortalNow()
-    local portal = findLobbyPortalByKeywords({"infinity mansion", "mansion", "infinity_mansion"}, nil)
-    if portal then
-        teleportAndTriggerPortal(portal)
-        updateEventStatus("Infinity Mansion — Touched Pad")
-        return true
-    end
-    updateEventStatus("Infinity Mansion — Pad not found in Lobby")
-    return false
 end
 
 local function isInActiveMatch()
@@ -1508,9 +1426,9 @@ end
 local Rayfield = loadstring(game:HttpGet("https://sirius.menu/rayfield"))()
 
 local Window = Rayfield:CreateWindow({
-    Name = "Anime Adventures | Unified Hub (v1.9)",
-    LoadingTitle = "Anime Adventures Suite v1.9",
-    LoadingSubtitle = "Summer Event Pod Touch + Find Match + Captcha • Smart Path • Webhook",
+    Name = "Anime Adventures | Unified Hub (v2.1)",
+    LoadingTitle = "Anime Adventures Suite v2.1",
+    LoadingSubtitle = "Exact enel_ship._summereventp TP • MatchmakingPrompt • CaptchaWindow",
     ConfigurationSaving = {
         Enabled = true,
         FolderName = "AA_Unified_Hub",
@@ -1524,7 +1442,7 @@ local EventsTab = Window:CreateTab("Events (Summer / 3x)", 4483362458)
 
 EventStatusLabel = EventsTab:CreateLabel("Event Status: Idle")
 
-EventsTab:CreateSection("1. Summer Event (Summer Hunt — Touch Pad + Find Match + Captcha)")
+EventsTab:CreateSection("1. Summer Event (enel_ship._summereventp + Find Match + Captcha)")
 
 EventsTab:CreateToggle({
     Name = "Auto-TP & Farm Summer Event",
