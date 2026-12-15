@@ -1,9 +1,10 @@
 -- ============================================================================
--- ANIME ADVENTURES: UNIFIED RAYFIELD HUB (v2.7)
--- Fixes in v2.7:
---   • Strict PlaceId == 8304191830 check in isInLobby() so lobby teleports NEVER
---     fire inside a base-defense match map
---   • Removed void coordinate fallback outside the main summon/spin lobby
+-- ANIME ADVENTURES: UNIFIED RAYFIELD HUB (v2.8)
+-- Fixes in v2.8:
+--   • Fixed isInLobby() for Update 21+ sub-place PlaceIds: detects spin/summon
+--     lobby via enel_ship / _summereventp / _LOBBIES while strictly excluding
+--     base-defense stages (_UNITS / Waves UI)
+--   • Sustained Heartbeat CFrame + TouchInterest on enel_ship._summereventp
 -- ============================================================================
 
 local env = (getgenv and getgenv()) or _G
@@ -24,7 +25,7 @@ local CoreGui = game:GetService("CoreGui")
 local LocalPlayer = Players.LocalPlayer
 local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
 
-local LOBBY_PLACE_ID = 8304191830
+local ROOT_UNIVERSE_ID = 8304191830
 local SUMMER_POD_FALLBACK_POS = Vector3.new(23016.24, 1024.72, -108423.27)
 local MACRO_FOLDER = "AA_Unified_Hub/Macros"
 local GITHUB_RAW_URL = "https://raw.githubusercontent.com/K4is3l/aa_unifieda/refs/heads/main/AA_Unified.lua"
@@ -292,25 +293,33 @@ local function sendDiscordWebhook(title, description, colorDecimal, fields, ping
 end
 
 -- ============================================================================
--- 3. INPUT, STRICT PLACE DETECTION & GUI HELPERS
+-- 3. INPUT, SPIN LOBBY VS. DEFENSE STAGE DETECTION & GUI HELPERS
 -- ============================================================================
 local function isInLobby()
-    -- Strictly true ONLY in the main spin/summon lobby PlaceId (8304191830)
-    -- Never true inside any base-defense match stage
-    if game.PlaceId ~= LOBBY_PLACE_ID then
+    -- 1. If base-defense stage objects exist, we are NEVER in the spin/summon lobby
+    if workspace:FindFirstChild("_UNITS") or workspace:FindFirstChild("Units") then
         return false
     end
-    if PlayerGui:FindFirstChild("Waves", true) then
+    local wavesObj = PlayerGui:FindFirstChild("Waves", true)
+    if wavesObj and wavesObj:IsA("GuiObject") and wavesObj.Visible then
         return false
     end
-    return true
+
+    -- 2. Positive spin/summon lobby landmarks (works regardless of sub-place PlaceId)
+    if workspace:FindFirstChild("enel_ship")
+        or workspace:FindFirstChild("_summereventp", true)
+        or workspace:FindFirstChild("_LOBBIES")
+        or workspace:FindFirstChild("Lobbies")
+        or PlayerGui:FindFirstChild("LeftUI_test") then
+        return true
+    end
+
+    -- 3. Fallback if still streaming in on root PlaceId
+    return (game.PlaceId == ROOT_UNIVERSE_ID)
 end
 
 local function isInActiveMatch()
-    if game.PlaceId == LOBBY_PLACE_ID then
-        return false
-    end
-    return true
+    return not isInLobby()
 end
 
 local function isGuiActuallyVisible(guiObj)
@@ -546,7 +555,6 @@ local function isAnyEventActive()
 end
 
 local function teleportToCFrameSustained(targetCFrame, touchRoot)
-    -- Safety guard: never teleport character if not in the main summon/spin lobby
     if not isInstanceAlive() or not isInLobby() then return false end
 
     local character = LocalPlayer.Character or LocalPlayer.CharacterAdded:Wait()
@@ -1623,9 +1631,9 @@ local Rayfield = loadstring(game:HttpGet("https://sirius.menu/rayfield"))()
 if not isInstanceAlive() then return end
 
 local Window = Rayfield:CreateWindow({
-    Name = "Anime Adventures | Unified Hub (v2.7)",
-    LoadingTitle = "Anime Adventures Suite v2.7",
-    LoadingSubtitle = "Strict PlaceId Lobby Lock • Sustained Pod TP • Crash Toggle",
+    Name = "Anime Adventures | Unified Hub (v2.8)",
+    LoadingTitle = "Anime Adventures Suite v2.8",
+    LoadingSubtitle = "Update 21+ Sub-Place Lobby Fix • Sustained Pod TP • Crash Toggle",
     ConfigurationSaving = {
         Enabled = true,
         FolderName = "AA_Unified_Hub",
@@ -1654,10 +1662,10 @@ EventsTab:CreateToggle({
             Config.AutoInventoryPortal = false
             Config.LobbyEnabled = false
             if isInLobby() then
-                updateEventStatus("Summer Event Active — Teleporting to pod...")
+                updateEventStatus("Spin Lobby detected — TP'ing to enel_ship._summereventp...")
                 task.spawn(executeSummerEventStep, true)
             else
-                updateEventStatus("In Defense Match — Auto-picking cards (Lobby TP paused)")
+                updateEventStatus("In Defense Stage — Lobby TP disabled")
             end
         else
             updateEventStatus("Summer Event Stopped")
