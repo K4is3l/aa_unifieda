@@ -1,10 +1,13 @@
 -- ============================================================================
--- ANIME ADVENTURES: UNIFIED RAYFIELD HUB (v2.9)
--- Fixes in v2.9:
---   • Removed workspace._UNITS from blocking isInLobby() (main lobby also has
---     _UNITS for equipped/showcase units)
---   • isInLobby() now returns true whenever enel_ship, _summereventp, or
---     _LOBBIES exists in workspace, and false in defense maps where they don't
+-- ANIME ADVENTURES: UNIFIED RAYFIELD HUB (v3.0)
+-- Fixes in v3.0:
+--   • Rebuilt Macro & Farming Tab into 3 clean, uncluttered sections
+--   • Added live Red (🔴 OFF) / Green (🟢 ON) Recording Indicator + MM:SS Timer
+--   • Added dedicated Play Macro Toggle + Quick Start / Stop controls
+--   • Fixed Smart Path & Unit Auto-Place:
+--       - Accurately extracts equipped unit UUIDs from hotbar slots
+--       - Detects map path waypoints even when nodes aren't prefixed with "Waypoint"
+--       - Uses flat upright CFrame.new(pos) so server never rejects tilted CFrames
 -- ============================================================================
 
 local env = (getgenv and getgenv()) or _G
@@ -87,16 +90,16 @@ local Config = {
     MacroEnabled = false,
     MacroMode = "Auto (JSON -> Path)",
     SelectedMacroName = "default_macro",
-    PathPercent = 50,
+    PathPercent = 45,
     PathSideOffset = 4.5,
     SmartCliffSearch = true,
-    CliffSearchRadius = 24,
+    CliffSearchRadius = 26,
     MaxUnitsPerSlot = 3,
     AutoPlace = true,
     AutoUpgrade = true,
     AutoReplay = true,
     MaxUpgradeWave = 15,
-    MacroLoopDelay = 1.5,
+    MacroLoopDelay = 1.25,
 
     -- Security, Captcha & Teleport Persistence
     AutoCaptcha = true,
@@ -295,7 +298,6 @@ end
 -- 3. INPUT, MAIN LOBBY VS. DEFENSE STAGE DETECTION & GUI HELPERS
 -- ============================================================================
 local function isInLobby()
-    -- Main Spin/Summon Lobby landmarks (none of these exist inside defense maps)
     if workspace:FindFirstChild("enel_ship")
         or workspace:FindFirstChild("_summereventp", true)
         or workspace:FindFirstChild("_LOBBIES")
@@ -1071,22 +1073,48 @@ local function runEventsLoop()
 end
 
 -- ============================================================================
--- 6. MACRO RECORDER, JSON STORAGE & SMART PATH + ELEVATED CLIFF AUTO-PLACE
+-- 6. MACRO RECORDER (RED/GREEN + MINUTES TIMER) & SMART PATH UNIT PLACEMENT
 -- ============================================================================
 local recordStartTime = 0
+local lastRecordedDurationSec = 0
 local RecordedActions = {}
 local PlaybackStepIndex = 1
 local PlaybackStartTime = 0
 local MatchStartTime = os.clock()
 local TotalRunsCompleted = 0
 local smartPlacedCounts = {}
+local cachedEquippedUnits = {}
+local lastUnitScanTime = 0
+
+local RecordIndicatorLabel = nil
 local MacroStatusLabel = nil
+local PlayMacroToggleRef = nil
+local RecordMacroToggleRef = nil
+
+local function formatMinutesAndSeconds(totalSeconds)
+    local secs = math.max(0, math.floor(totalSeconds))
+    local mins = math.floor(secs / 60)
+    local rem = secs % 60
+    return string.format("%02d:%02d (%.2f min)", mins, rem, totalSeconds / 60)
+end
+
+local function updateRecordIndicator()
+    if not isInstanceAlive() or not RecordIndicatorLabel then return end
+    pcall(function()
+        if isRecording then
+            local elapsed = os.clock() - recordStartTime
+            RecordIndicatorLabel:Set(string.format("🟢 RECORDING: ON  |  Time: %s  |  Actions: %d", formatMinutesAndSeconds(elapsed), #RecordedActions))
+        else
+            RecordIndicatorLabel:Set(string.format("🔴 RECORDING: OFF  |  Last Length: %s  |  Saved Steps: %d", formatMinutesAndSeconds(lastRecordedDurationSec), #RecordedActions))
+        end
+    end)
+end
 
 local function updateMacroStatus(text)
     if not isInstanceAlive() then return end
     if MacroStatusLabel then
         pcall(function()
-            MacroStatusLabel:Set("Macro Status: " .. text)
+            MacroStatusLabel:Set("Status: " .. text)
         end)
     end
 end
@@ -1145,7 +1173,9 @@ local function loadMacroFromJSON(macroName)
     local filePath = MACRO_FOLDER .. "/" .. cleanName .. ".json"
     if not isfile(filePath) then
         RecordedActions = {}
-        updateMacroStatus("No JSON found — Ready for Smart Path %")
+        lastRecordedDurationSec = 0
+        updateRecordIndicator()
+        updateMacroStatus("No JSON file yet — Smart Path % ready")
         return false
     end
 
@@ -1156,6 +1186,9 @@ local function loadMacroFromJSON(macroName)
     if ok and type(decoded) == "table" then
         RecordedActions = decoded
         PlaybackStepIndex = 1
+        local lastStep = RecordedActions[#RecordedActions]
+        lastRecordedDurationSec = (lastStep and tonumber(lastStep.Time)) or 0
+        updateRecordIndicator()
         updateMacroStatus("Loaded '" .. cleanName .. "' (" .. #RecordedActions .. " steps)")
         return true
     else
@@ -1188,7 +1221,7 @@ local function initMacroRecorderHook()
                     UnitUUID = unitUUID,
                     CFrame = serializeCFrame(cf)
                 })
-                task.spawn(updateMacroStatus, "Recording... (" .. #RecordedActions .. " actions)")
+                task.spawn(updateRecordIndicator)
 
             elseif remoteName == "upgrade_unit_ingame" or remoteName == "upgrade_unit" then
                 local targetModel = args[1]
@@ -1199,7 +1232,7 @@ local function initMacroRecorderHook()
                         Time = elapsed,
                         Position = { pivot.X, pivot.Y, pivot.Z }
                     })
-                    task.spawn(updateMacroStatus, "Recording... (" .. #RecordedActions .. " actions)")
+                    task.spawn(updateRecordIndicator)
                 end
 
             elseif remoteName == "sell_unit_ingame" or remoteName == "sell_unit" then
@@ -1211,7 +1244,7 @@ local function initMacroRecorderHook()
                         Time = elapsed,
                         Position = { pivot.X, pivot.Y, pivot.Z }
                     })
-                    task.spawn(updateMacroStatus, "Recording... (" .. #RecordedActions .. " actions)")
+                    task.spawn(updateRecordIndicator)
                 end
             end
         end
@@ -1221,28 +1254,37 @@ local function initMacroRecorderHook()
 end
 
 local function getMapPathWaypoints()
-    local mapContainer = workspace:FindFirstChild("_MAP") or workspace:FindFirstChild("Map") or workspace
+    local searchRoots = {}
+    if workspace:FindFirstChild("_MAP") then table.insert(searchRoots, workspace._MAP) end
+    if workspace:FindFirstChild("Map") then table.insert(searchRoots, workspace.Map) end
+    table.insert(searchRoots, workspace)
+
     local pathCandidates = {}
 
-    for _, obj in ipairs(mapContainer:GetDescendants()) do
-        if obj:IsA("Folder") or obj:IsA("Model") then
-            local n = obj.Name:lower()
-            if n == "path" or n == "paths" or n == "waypoints" or n == "nodes" or n:find("path_") then
-                local pts = {}
-                for _, child in ipairs(obj:GetDescendants()) do
-                    if child:IsA("BasePart") then
-                        local num = tonumber(child.Name:match("%d+"))
-                        if num then table.insert(pts, { index = num, part = child }) end
+    for _, root in ipairs(searchRoots) do
+        for _, obj in ipairs(root:GetDescendants()) do
+            if obj:IsA("Folder") or obj:IsA("Model") then
+                local n = obj.Name:lower()
+                if n == "path" or n == "paths" or n == "waypoints" or n == "nodes" or n:find("path") or n:find("waypoint") then
+                    local pts = {}
+                    for idx, child in ipairs(obj:GetChildren()) do
+                        if child:IsA("BasePart") then
+                            local num = tonumber(child.Name:match("%d+")) or idx
+                            table.insert(pts, { index = num, part = child })
+                        end
                     end
-                end
-                if #pts >= 2 then
-                    table.sort(pts, function(a, b) return a.index < b.index end)
-                    local ordered = {}
-                    for _, item in ipairs(pts) do table.insert(ordered, item.part.Position) end
-                    table.insert(pathCandidates, ordered)
+                    if #pts >= 2 then
+                        table.sort(pts, function(a, b) return a.index < b.index end)
+                        local ordered = {}
+                        for _, item in ipairs(pts) do
+                            table.insert(ordered, item.part.Position)
+                        end
+                        table.insert(pathCandidates, ordered)
+                    end
                 end
             end
         end
+        if #pathCandidates > 0 then break end
     end
 
     table.sort(pathCandidates, function(a, b) return #a > #b end)
@@ -1263,7 +1305,7 @@ end
 local function isPositionOccupiedByUnit(pos, minSpacing)
     local unitsFolder = workspace:FindFirstChild("_UNITS") or workspace:FindFirstChild("Units")
     if not unitsFolder then return false end
-    local spacing = minSpacing or 2.4
+    local spacing = minSpacing or 2.6
     for _, unitModel in ipairs(unitsFolder:GetChildren()) do
         if (unitModel:GetPivot().Position - pos).Magnitude < spacing then
             return true
@@ -1272,9 +1314,9 @@ local function isPositionOccupiedByUnit(pos, minSpacing)
     return false
 end
 
-local function findElevatedCliffPosition(centerPos, forwardDir, searchRadius, copyIndex)
+local function findElevatedCliffPosition(centerPos, searchRadius, copyIndex)
     local rayParams = buildPlacementRaycastParams()
-    local baseRay = workspace:Raycast(centerPos + Vector3.new(0, 10, 0), Vector3.new(0, -25, 0), rayParams)
+    local baseRay = workspace:Raycast(centerPos + Vector3.new(0, 12, 0), Vector3.new(0, -30, 0), rayParams)
     local roadY = baseRay and baseRay.Position.Y or centerPos.Y
 
     local validCliffSpots = {}
@@ -1283,16 +1325,16 @@ local function findElevatedCliffPosition(centerPos, forwardDir, searchRadius, co
         for angleDeg = 0, 345, angleStep do
             local rad = math.rad(angleDeg)
             local sampleXZ = centerPos + Vector3.new(math.cos(rad) * radius, 0, math.sin(rad) * radius)
-            local hit = workspace:Raycast(Vector3.new(sampleXZ.X, roadY + 32, sampleXZ.Z), Vector3.new(0, -42, 0), rayParams)
+            local hit = workspace:Raycast(Vector3.new(sampleXZ.X, roadY + 35, sampleXZ.Z), Vector3.new(0, -45, 0), rayParams)
 
             if hit and hit.Instance and hit.Instance.CanCollide then
                 local heightDiff = hit.Position.Y - roadY
-                local isFlatTop = hit.Normal.Y >= 0.90
+                local isFlatTop = hit.Normal.Y >= 0.92
                 local partName = hit.Instance.Name:lower()
                 local isExplicitHill = partName:find("hill") or partName:find("cliff") or partName:find("high")
 
-                if isFlatTop and (heightDiff >= 3.5 or isExplicitHill) and heightDiff <= 32 then
-                    if not isPositionOccupiedByUnit(hit.Position, 2.5) then
+                if isFlatTop and (heightDiff >= 3.2 or isExplicitHill) and heightDiff <= 35 then
+                    if not isPositionOccupiedByUnit(hit.Position, 2.6) then
                         table.insert(validCliffSpots, {
                             pos = hit.Position,
                             dist = (Vector2.new(hit.Position.X, hit.Position.Z) - Vector2.new(centerPos.X, centerPos.Z)).Magnitude,
@@ -1310,7 +1352,8 @@ local function findElevatedCliffPosition(centerPos, forwardDir, searchRadius, co
             return a.dist < b.dist
         end)
         local chosenPos = validCliffSpots[math.min(copyIndex, #validCliffSpots)].pos
-        return CFrame.lookAt(chosenPos, chosenPos + forwardDir), true
+        -- Upright CFrame.new(pos) prevents server placement rejection from tilted orientation
+        return CFrame.new(chosenPos), true
     end
     return nil, false
 end
@@ -1348,67 +1391,159 @@ local function getCFrameAtPathPercentage(waypoints, percent, copyIndex, isHillUn
     end
 
     if isHillUnit and Config.SmartCliffSearch then
-        local cliffCFrame, foundCliff = findElevatedCliffPosition(pointOnPath, forwardDir, Config.CliffSearchRadius, copyIndex)
-        if foundCliff and cliffCFrame then return cliffCFrame, true end
+        local cliffCFrame, foundCliff = findElevatedCliffPosition(pointOnPath, Config.CliffSearchRadius, copyIndex)
+        if foundCliff and cliffCFrame then
+            return cliffCFrame, true
+        end
     end
 
-    local rightDir = forwardDir:Cross(Vector3.new(0, 1, 0)).Unit
+    local rightDir = forwardDir:Cross(Vector3.new(0, 1, 0))
+    if rightDir.Magnitude < 0.01 then
+        rightDir = Vector3.new(1, 0, 0)
+    else
+        rightDir = rightDir.Unit
+    end
+
     local sideSign = (copyIndex % 2 == 0) and 1 or -1
-    local alongJitter = ((copyIndex - 1) * 1.8) - 2.5
-    local placementPos = pointOnPath + (rightDir * (Config.PathSideOffset * sideSign)) + (forwardDir * alongJitter) + Vector3.new(0, 1.5, 0)
+    local alongJitter = ((copyIndex - 1) * 2.2) - 2.2
+    local samplePos = pointOnPath + (rightDir * (Config.PathSideOffset * sideSign)) + (forwardDir * alongJitter)
 
-    local rayResult = workspace:Raycast(placementPos + Vector3.new(0, 15, 0), Vector3.new(0, -30, 0), buildPlacementRaycastParams())
-    if rayResult then placementPos = rayResult.Position end
+    local rayParams = buildPlacementRaycastParams()
+    local rayResult = workspace:Raycast(samplePos + Vector3.new(0, 20, 0), Vector3.new(0, -40, 0), rayParams)
+    local finalPos = rayResult and rayResult.Position or samplePos
 
-    return CFrame.lookAt(placementPos, placementPos + forwardDir), false
+    -- Nudge if occupied by another placed unit
+    if isPositionOccupiedByUnit(finalPos, 2.5) then
+        finalPos = finalPos + (forwardDir * 2.8)
+        local retryRay = workspace:Raycast(finalPos + Vector3.new(0, 20, 0), Vector3.new(0, -40, 0), rayParams)
+        if retryRay then finalPos = retryRay.Position end
+    end
+
+    -- Upright CFrame.new(finalPos) ensures Anime Adventures server accepts the ground position
+    return CFrame.new(finalPos), false
 end
 
-local function detectUnitPlacementType(slotContainer, unitUUID)
-    if slotContainer then
-        for _, desc in ipairs(slotContainer:GetDescendants()) do
-            local n = desc.Name:lower()
-            if n:find("hill") or n:find("air") or n:find("cliff") or n:find("ranged") or n:find("hybrid") then
+local function detectUnitPlacementType(slotContainer)
+    if not slotContainer then return false end
+    for _, desc in ipairs(slotContainer:GetDescendants()) do
+        local n = desc.Name:lower()
+        if n:find("hill") or n:find("air") or n:find("cliff") or n:find("ranged") or n:find("hybrid") then
+            return true
+        end
+        if desc:IsA("TextLabel") then
+            local t = desc.Text:lower()
+            if t == "hill" or t == "air" or t == "hybrid" or t:find("cliff") then
                 return true
-            end
-            if desc:IsA("TextLabel") then
-                local t = desc.Text:lower()
-                if t == "hill" or t == "air" or t == "hybrid" or t:find("cliff") then return true end
             end
         end
     end
     return false
 end
 
+local function isValidUUIDString(str)
+    if type(str) ~= "string" then return false end
+    -- Standard UUID (36 chars with hyphens) or 20+ char alphanumeric unit ID
+    if str:match("^%x%x%x%x%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%x%x%x%x%x%x%x%x$") then
+        return true
+    end
+    if str:match("^[%w_%-]+$") and #str >= 20 and not str:find("Frame") and not str:find("Button") and not str:find("Image") then
+        return true
+    end
+    return false
+end
+
 local function getEquippedUnitsInfo()
     local units, seen = {}, {}
-    local hotbar = PlayerGui:FindFirstChild("Units", true) or PlayerGui:FindFirstChild("Loadout", true) or PlayerGui:FindFirstChild("Hotbar", true)
-    local searchRoot = hotbar or PlayerGui
-    for _, obj in ipairs(searchRoot:GetDescendants()) do
-        if obj:IsA("StringValue") or obj:IsA("ObjectValue") then
-            local val = tostring(obj.Value)
-            if val:match("^[%w%-]+$") and #val >= 12 and not seen[val] then
-                if obj.Name:lower():find("uuid") or obj.Name:lower():find("unit") or obj.Name:lower():find("id") then
-                    seen[val] = true
-                    local slotFrame = obj:FindFirstAncestorWhichIsA("Frame") or obj.Parent
-                    table.insert(units, { uuid = val, isHill = detectUnitPlacementType(slotFrame, val) })
+
+    -- Priority 1: Scan hotbar / loadout UI containers for StringValue / ObjectValue / Attribute UUIDs
+    local hotbarRoots = {}
+    for _, name in ipairs({ "Units", "Loadout", "Hotbar", "BottomUI", "MainUI" }) do
+        local found = PlayerGui:FindFirstChild(name, true)
+        if found then table.insert(hotbarRoots, found) end
+    end
+    if #hotbarRoots == 0 then table.insert(hotbarRoots, PlayerGui) end
+
+    for _, root in ipairs(hotbarRoots) do
+        for _, obj in ipairs(root:GetDescendants()) do
+            -- Check Attributes (many AA updates store UUID in attribute "UUID" or "UnitUUID")
+            if obj.GetAttributes then
+                for attrName, attrVal in pairs(obj:GetAttributes()) do
+                    local s = tostring(attrVal)
+                    if isValidUUIDString(s) and not seen[s] then
+                        seen[s] = true
+                        local slotFrame = obj:IsA("GuiObject") and obj or obj:FindFirstAncestorWhichIsA("GuiObject")
+                        table.insert(units, { uuid = s, isHill = detectUnitPlacementType(slotFrame) })
+                    end
                 end
             end
-        elseif (obj:IsA("Frame") or obj:IsA("ImageButton")) and obj.Name:match("^[%w%-]+$") and #obj.Name >= 16 and not seen[obj.Name] then
-            seen[obj.Name] = true
-            table.insert(units, { uuid = obj.Name, isHill = detectUnitPlacementType(obj, obj.Name) })
+
+            -- Check StringValue / ObjectValue children inside hotbar slots
+            if obj:IsA("StringValue") or obj:IsA("ObjectValue") then
+                local val = tostring(obj.Value)
+                if isValidUUIDString(val) and not seen[val] then
+                    seen[val] = true
+                    local slotFrame = obj:FindFirstAncestorWhichIsA("GuiObject")
+                    table.insert(units, { uuid = val, isHill = detectUnitPlacementType(slotFrame) })
+                end
+            end
+        end
+        if #units >= 6 then break end
+    end
+
+    -- Priority 2: Check LocalPlayer attributes / leaderstats / equipped folder if hotbar yielded 0
+    if #units == 0 then
+        for _, container in ipairs({ LocalPlayer, ReplicatedStorage }) do
+            for _, obj in ipairs(container:GetDescendants()) do
+                if obj:IsA("StringValue") and isValidUUIDString(obj.Value) and not seen[obj.Value] then
+                    seen[obj.Value] = true
+                    table.insert(units, { uuid = obj.Value, isHill = false })
+                    if #units >= 6 then break end
+                end
+            end
+            if #units >= 6 then break end
         end
     end
+
     return units
+end
+
+local function invokeSpawnUnitSafe(spawnRemote, uuid, spawnCFrame)
+    if not spawnRemote or not uuid or not spawnCFrame then return false end
+
+    local ok, res = pcall(function()
+        if spawnRemote:IsA("RemoteFunction") then
+            return spawnRemote:InvokeServer(uuid, spawnCFrame)
+        elseif spawnRemote:IsA("RemoteEvent") then
+            spawnRemote:FireServer(uuid, spawnCFrame)
+            return true
+        end
+    end)
+
+    if ok and res ~= false then
+        return true
+    end
+
+    -- Fallback 3-arg signature used in newer AA builds: (uuid, cframe, isAuto/bool)
+    local ok2, res2 = pcall(function()
+        if spawnRemote:IsA("RemoteFunction") then
+            return spawnRemote:InvokeServer(uuid, spawnCFrame, false)
+        elseif spawnRemote:IsA("RemoteEvent") then
+            spawnRemote:FireServer(uuid, spawnCFrame, false)
+            return true
+        end
+    end)
+
+    return ok2 and (res2 ~= false)
 end
 
 local function findNearestOwnedUnit(posTable, maxDist)
     local unitsFolder = workspace:FindFirstChild("_UNITS") or workspace:FindFirstChild("Units")
     if not unitsFolder or type(posTable) ~= "table" then return nil end
     local targetVec = Vector3.new(posTable[1], posTable[2], posTable[3])
-    local closestModel, bestDist = nil, maxDist or 4.5
+    local closestModel, bestDist = nil, maxDist or 5.0
     for _, unitModel in ipairs(unitsFolder:GetChildren()) do
         local owner = unitModel:FindFirstChild("Owner") or unitModel:FindFirstChild("_stats")
-        if owner and tostring(owner.Value):find(LocalPlayer.Name) then
+        if not owner or tostring(owner.Value):find(LocalPlayer.Name) then
             local dist = (unitModel:GetPivot().Position - targetVec).Magnitude
             if dist <= bestDist then
                 bestDist = dist
@@ -1453,38 +1588,41 @@ local function runRecordedPlayback()
         updateMacroStatus("Playback Complete (" .. #RecordedActions .. "/" .. #RecordedActions .. ")")
         return
     end
-    if (os.clock() - PlaybackStartTime) < (step.Time or 0) then return end
+    if (os.clock() - PlaybackStartTime) < (step.Time or 0) then
+        local waitLeft = math.max(0, (step.Time or 0) - (os.clock() - PlaybackStartTime))
+        updateMacroStatus(string.format("Playing Step %d/%d (next in %.1fs)", PlaybackStepIndex, #RecordedActions, waitLeft))
+        return
+    end
 
     if step.Action == "Place" and Config.AutoPlace then
         local spawnRemote = c2s:FindFirstChild("spawn_unit") or c2s:FindFirstChild("request_spawn_unit")
         if spawnRemote then
             local cf = deserializeCFrame(step.CFrame)
-            local ok = pcall(function()
-                if spawnRemote:IsA("RemoteFunction") then spawnRemote:InvokeServer(step.UnitUUID, cf)
-                else spawnRemote:FireServer(step.UnitUUID, cf) end
-            end)
-            if ok then
-                updateMacroStatus("Step " .. PlaybackStepIndex .. "/" .. #RecordedActions .. " (Placed)")
+            if invokeSpawnUnitSafe(spawnRemote, step.UnitUUID, cf) then
+                updateMacroStatus("Played Step " .. PlaybackStepIndex .. "/" .. #RecordedActions .. " (Placed)")
                 PlaybackStepIndex += 1
             end
         end
     elseif step.Action == "Upgrade" and Config.AutoUpgrade then
-        if getCurrentWave() > Config.MaxUpgradeWave then PlaybackStepIndex += 1 return end
+        if getCurrentWave() > Config.MaxUpgradeWave then
+            PlaybackStepIndex += 1
+            return
+        end
         local upgradeRemote = c2s:FindFirstChild("upgrade_unit_ingame") or c2s:FindFirstChild("upgrade_unit")
-        local unitModel = findNearestOwnedUnit(step.Position, 5)
+        local unitModel = findNearestOwnedUnit(step.Position, 6)
         if upgradeRemote and unitModel then
             local ok = pcall(function()
                 if upgradeRemote:IsA("RemoteFunction") then upgradeRemote:InvokeServer(unitModel)
                 else upgradeRemote:FireServer(unitModel) end
             end)
             if ok then
-                updateMacroStatus("Step " .. PlaybackStepIndex .. "/" .. #RecordedActions .. " (Upgraded)")
+                updateMacroStatus("Played Step " .. PlaybackStepIndex .. "/" .. #RecordedActions .. " (Upgraded)")
                 PlaybackStepIndex += 1
             end
         end
     elseif step.Action == "Sell" then
         local sellRemote = c2s:FindFirstChild("sell_unit_ingame") or c2s:FindFirstChild("sell_unit")
-        local unitModel = findNearestOwnedUnit(step.Position, 5)
+        local unitModel = findNearestOwnedUnit(step.Position, 6)
         if sellRemote and unitModel then
             pcall(function()
                 if sellRemote:IsA("RemoteFunction") then sellRemote:InvokeServer(unitModel)
@@ -1500,35 +1638,55 @@ end
 local function runSmartPathPlacement()
     if not isInstanceAlive() then return end
     local c2s = getEndpoints()
-    if not c2s then return end
+    if not c2s then
+        updateMacroStatus("Waiting for ReplicatedStorage.endpoints...")
+        return
+    end
 
     if Config.AutoPlace then
         local spawnRemote = c2s:FindFirstChild("spawn_unit") or c2s:FindFirstChild("request_spawn_unit")
-        local equippedUnits = getEquippedUnitsInfo()
+        if #cachedEquippedUnits == 0 or (os.clock() - lastUnitScanTime) > 5 then
+            cachedEquippedUnits = getEquippedUnitsInfo()
+            lastUnitScanTime = os.clock()
+        end
+
         local waypoints = getMapPathWaypoints()
 
-        if spawnRemote and #equippedUnits > 0 then
-            for slotIdx, unitInfo in ipairs(equippedUnits) do
-                if not isInstanceAlive() then return end
+        if not spawnRemote then
+            updateMacroStatus("spawn_unit remote not found")
+        elseif #cachedEquippedUnits == 0 then
+            updateMacroStatus("No equipped unit UUIDs detected yet")
+        elseif not waypoints or #waypoints < 2 then
+            updateMacroStatus("Scanning map path waypoints...")
+        else
+            for slotIdx, unitInfo in ipairs(cachedEquippedUnits) do
+                if not isInstanceAlive() or not Config.MacroEnabled then return end
                 local uuid = unitInfo.uuid
                 smartPlacedCounts[uuid] = smartPlacedCounts[uuid] or 0
 
                 if smartPlacedCounts[uuid] < Config.MaxUnitsPerSlot then
                     local copyNum = smartPlacedCounts[uuid] + 1
-                    local spawnCFrame, placedOnCliff = getCFrameAtPathPercentage(waypoints, Config.PathPercent, slotIdx + smartPlacedCounts[uuid], unitInfo.isHill)
-                    local ok = pcall(function()
-                        if spawnRemote:IsA("RemoteFunction") then spawnRemote:InvokeServer(uuid, spawnCFrame)
-                        elseif spawnRemote:IsA("RemoteEvent") then spawnRemote:FireServer(uuid, spawnCFrame) end
-                    end)
-                    if ok then
+                    local spawnCFrame, placedOnCliff = getCFrameAtPathPercentage(
+                        waypoints,
+                        Config.PathPercent,
+                        slotIdx + smartPlacedCounts[uuid],
+                        unitInfo.isHill
+                    )
+
+                    if invokeSpawnUnitSafe(spawnRemote, uuid, spawnCFrame) then
                         smartPlacedCounts[uuid] = copyNum
-                        updateMacroStatus("Smart Path (" .. Config.PathPercent .. "%) — Slot " .. slotIdx .. " [" .. (placedOnCliff and "Cliff" or "Ground") .. "]")
+                        updateMacroStatus(string.format(
+                            "Smart Path %d%% — Slot %d (%d/%d) [%s]",
+                            Config.PathPercent,
+                            slotIdx,
+                            copyNum,
+                            Config.MaxUnitsPerSlot,
+                            placedOnCliff and "Cliff" or "Ground"
+                        ))
                         task.wait(0.35)
                     end
                 end
             end
-        else
-            updateMacroStatus("Smart Path (" .. Config.PathPercent .. "%) — Scanning Hotbar...")
         end
     end
 
@@ -1537,7 +1695,7 @@ local function runSmartPathPlacement()
         local unitsFolder = workspace:FindFirstChild("_UNITS") or workspace:FindFirstChild("Units")
         if upgradeRemote and unitsFolder then
             for _, unitModel in ipairs(unitsFolder:GetChildren()) do
-                if not isInstanceAlive() then return end
+                if not isInstanceAlive() or not Config.MacroEnabled then return end
                 local owner = unitModel:FindFirstChild("Owner") or unitModel:FindFirstChild("_stats")
                 if owner and tostring(owner.Value):find(LocalPlayer.Name) then
                     pcall(function()
@@ -1603,13 +1761,27 @@ local function runMatchLoop()
             elseif Config.MacroMode == "Smart Path %" then
                 runSmartPathPlacement()
             else
-                if #RecordedActions > 0 then runRecordedPlayback() else runSmartPathPlacement() end
+                if #RecordedActions > 0 then
+                    runRecordedPlayback()
+                else
+                    runSmartPathPlacement()
+                end
             end
             checkReplayScreen()
         end
         task.wait(Config.MacroLoopDelay)
     end
 end
+
+-- Live 1-second ticker for the Red/Green Recording Timer
+task.spawn(function()
+    while isInstanceAlive() do
+        if isRecording then
+            updateRecordIndicator()
+        end
+        task.wait(0.5)
+    end
+end)
 
 -- ============================================================================
 -- 7. RAYFIELD UI INITIALIZATION
@@ -1618,9 +1790,9 @@ local Rayfield = loadstring(game:HttpGet("https://sirius.menu/rayfield"))()
 if not isInstanceAlive() then return end
 
 local Window = Rayfield:CreateWindow({
-    Name = "Anime Adventures | Unified Hub (v2.9)",
-    LoadingTitle = "Anime Adventures Suite v2.9",
-    LoadingSubtitle = "Main Lobby enel_ship Lock • Sustained Pod TP • Crash Toggle",
+    Name = "Anime Adventures | Unified Hub (v3.0)",
+    LoadingTitle = "Anime Adventures Suite v3.0",
+    LoadingSubtitle = "Clean Macro Recorder • Smart Path Fix • Sustained Pod TP",
     ConfigurationSaving = {
         Enabled = true,
         FolderName = "AA_Unified_Hub",
@@ -1882,49 +2054,90 @@ LobbyTab:CreateDropdown({
     Callback = function(Options) Config.Difficulty = Options[1] end
 })
 
--- TAB 3: MACRO & FARMING
+-- ============================================================================
+-- TAB 3: MACRO & FARMING (CLEAN 3-SECTION LAYOUT)
+-- ============================================================================
 local MacroTab = Window:CreateTab("Macro & Farming", 4483362458)
-MacroTab:CreateSection("Smart Path Auto-Place (Ground & Elevated Cliffs)")
 
-MacroTab:CreateSlider({
-    Name = "Path Placement Distance (%)",
-    Range = {0, 100},
-    Increment = 1,
-    Suffix = "% of Path",
-    CurrentValue = Config.PathPercent,
-    Flag = "PathPercent",
-    Callback = function(Value) Config.PathPercent = Value end
+-- SECTION 1: PLAY MACRO AREA
+MacroTab:CreateSection("1. Play Macro & Auto-Farm")
+
+MacroStatusLabel = MacroTab:CreateLabel("Status: Ready")
+
+PlayMacroToggleRef = MacroTab:CreateToggle({
+    Name = "▶ Play Macro (Start / Stop In-Game Farm)",
+    CurrentValue = Config.MacroEnabled,
+    Flag = "MacroEnabled",
+    Callback = function(Value)
+        Config.MacroEnabled = Value
+        if Value then
+            if isRecording then
+                isRecording = false
+                lastRecordedDurationSec = os.clock() - recordStartTime
+                updateRecordIndicator()
+                if RecordMacroToggleRef then
+                    pcall(function() RecordMacroToggleRef:Set(false) end)
+                end
+            end
+            PlaybackStepIndex = 1
+            PlaybackStartTime = 0
+            smartPlacedCounts = {}
+            cachedEquippedUnits = {}
+            MatchStartTime = os.clock()
+            updateMacroStatus("Playing (" .. Config.MacroMode .. ")")
+        else
+            updateMacroStatus("Stopped")
+        end
+    end
+})
+
+MacroTab:CreateDropdown({
+    Name = "Playback Mode",
+    Options = {"Auto (JSON -> Path)", "Smart Path %", "Recorded JSON"},
+    CurrentOption = {Config.MacroMode},
+    MultipleOptions = false,
+    Flag = "MacroMode",
+    Callback = function(Options)
+        Config.MacroMode = Options[1]
+    end
 })
 
 MacroTab:CreateToggle({
-    Name = "Enable Hill/Cliff High-Ground Search (Air/Ranged Units)",
-    CurrentValue = Config.SmartCliffSearch,
-    Flag = "SmartCliffSearch",
-    Callback = function(Value) Config.SmartCliffSearch = Value end
+    Name = "Auto-Replay on Match End",
+    CurrentValue = Config.AutoReplay,
+    Flag = "AutoReplay",
+    Callback = function(Value) Config.AutoReplay = Value end
 })
 
-MacroTab:CreateSlider({
-    Name = "Cliff Search Radius",
-    Range = {10, 60},
-    Increment = 2,
-    Suffix = "Studs",
-    CurrentValue = Config.CliffSearchRadius,
-    Flag = "CliffSearchRadius",
-    Callback = function(Value) Config.CliffSearchRadius = Value end
-})
+-- SECTION 2: RECORD MACRO (RED / GREEN + MINUTES TIMER) & JSON FILES
+MacroTab:CreateSection("2. Record Macro & Files")
 
-MacroTab:CreateSlider({
-    Name = "Max Copies Per Equipped Unit",
-    Range = {1, 6},
-    Increment = 1,
-    Suffix = "Units",
-    CurrentValue = Config.MaxUnitsPerSlot,
-    Flag = "MaxUnitsPerSlot",
-    Callback = function(Value) Config.MaxUnitsPerSlot = Value end
-})
+RecordIndicatorLabel = MacroTab:CreateLabel("🔴 RECORDING: OFF  |  Last Length: 00:00 (0.00 min)  |  Saved Steps: 0")
 
-MacroTab:CreateSection("Macro Recorder & JSON Storage")
-MacroStatusLabel = MacroTab:CreateLabel("Macro Status: Ready")
+RecordMacroToggleRef = MacroTab:CreateToggle({
+    Name = "Record Macro (Green = Recording / Red = Off)",
+    CurrentValue = false,
+    Callback = function(Value)
+        isRecording = Value
+        if isRecording then
+            if Config.MacroEnabled then
+                Config.MacroEnabled = false
+                if PlayMacroToggleRef then
+                    pcall(function() PlayMacroToggleRef:Set(false) end)
+                end
+            end
+            RecordedActions = {}
+            recordStartTime = os.clock()
+            lastRecordedDurationSec = 0
+            updateRecordIndicator()
+            updateMacroStatus("Recording live placements & upgrades...")
+        else
+            lastRecordedDurationSec = os.clock() - recordStartTime
+            updateRecordIndicator()
+            updateMacroStatus(string.format("Recorded %d steps (%s)", #RecordedActions, formatMinutesAndSeconds(lastRecordedDurationSec)))
+        end
+    end
+})
 
 MacroTab:CreateInput({
     Name = "Macro File Name",
@@ -1937,7 +2150,7 @@ MacroTab:CreateInput({
 
 local MacroFileDropdown
 MacroFileDropdown = MacroTab:CreateDropdown({
-    Name = "Saved JSON Macros",
+    Name = "Saved Macros",
     Options = getSavedMacroFiles(),
     CurrentOption = {Config.SelectedMacroName},
     MultipleOptions = false,
@@ -1948,24 +2161,8 @@ MacroFileDropdown = MacroTab:CreateDropdown({
     end
 })
 
-MacroTab:CreateToggle({
-    Name = "Record Manual Placements & Upgrades",
-    CurrentValue = false,
-    Callback = function(Value)
-        isRecording = Value
-        if isRecording then
-            Config.MacroEnabled = false
-            RecordedActions = {}
-            recordStartTime = os.clock()
-            updateMacroStatus("Recording... Place or upgrade units now")
-        else
-            updateMacroStatus("Stopped (" .. #RecordedActions .. " actions recorded)")
-        end
-    end
-})
-
 MacroTab:CreateButton({
-    Name = "Save Recorded Macro to JSON",
+    Name = "Save Recorded Macro",
     Callback = function()
         if saveMacroToJSON(Config.SelectedMacroName) then
             MacroFileDropdown:Refresh(getSavedMacroFiles(), true)
@@ -1973,36 +2170,27 @@ MacroTab:CreateButton({
     end
 })
 
-MacroTab:CreateButton({
-    Name = "Load Selected JSON Macro",
-    Callback = function()
-        loadMacroFromJSON(Config.SelectedMacroName)
-    end
+-- SECTION 3: SMART PATH AUTO-PLACE & UPGRADE SETTINGS
+MacroTab:CreateSection("3. Smart Path Auto-Place & Upgrade")
+
+MacroTab:CreateSlider({
+    Name = "Path Placement Distance (%)",
+    Range = {0, 100},
+    Increment = 1,
+    Suffix = "% of Path",
+    CurrentValue = Config.PathPercent,
+    Flag = "PathPercent",
+    Callback = function(Value) Config.PathPercent = Value end
 })
 
-MacroTab:CreateSection("Wave Playback & Automation")
-MacroTab:CreateDropdown({
-    Name = "Placement Strategy",
-    Options = {"Auto (JSON -> Path)", "Smart Path %", "Recorded JSON"},
-    CurrentOption = {Config.MacroMode},
-    MultipleOptions = false,
-    Flag = "MacroMode",
-    Callback = function(Options) Config.MacroMode = Options[1] end
-})
-
-MacroTab:CreateToggle({
-    Name = "Enable In-Game Macro / Auto-Place",
-    CurrentValue = Config.MacroEnabled,
-    Flag = "MacroEnabled",
-    Callback = function(Value)
-        Config.MacroEnabled = Value
-        if Value then
-            PlaybackStepIndex = 1
-            PlaybackStartTime = 0
-            smartPlacedCounts = {}
-            MatchStartTime = os.clock()
-        end
-    end
+MacroTab:CreateSlider({
+    Name = "Max Units Per Slot",
+    Range = {1, 6},
+    Increment = 1,
+    Suffix = "Units",
+    CurrentValue = Config.MaxUnitsPerSlot,
+    Flag = "MaxUnitsPerSlot",
+    Callback = function(Value) Config.MaxUnitsPerSlot = Value end
 })
 
 MacroTab:CreateToggle({
@@ -2020,10 +2208,10 @@ MacroTab:CreateToggle({
 })
 
 MacroTab:CreateToggle({
-    Name = "Auto-Replay on Match End",
-    CurrentValue = Config.AutoReplay,
-    Flag = "AutoReplay",
-    Callback = function(Value) Config.AutoReplay = Value end
+    Name = "Smart Cliff Search (Air / Ranged Units)",
+    CurrentValue = Config.SmartCliffSearch,
+    Flag = "SmartCliffSearch",
+    Callback = function(Value) Config.SmartCliffSearch = Value end
 })
 
 MacroTab:CreateSlider({
