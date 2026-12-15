@@ -1,13 +1,13 @@
 -- ============================================================================
--- ANIME ADVENTURES: UNIFIED RAYFIELD HUB (v3.3)
--- Fixes in v3.3:
---   • Universal All-Map Path Discovery (4-layer fallback):
---       1. Standard Path / Waypoints / Nodes / Route folders (numbered or unnumbered)
---       2. Invisible (Transparency = 1) waypoint-part chain reconstruction
---          for Event, Portal, Raid, and obfuscated maps
---       3. Enemy Spawner/Portal -> Base/Goal/Nexus vector fallback
---       4. Combat-zone ground ring fallback (never stalls on any map)
---   • Verified _UNITS placement counter + Auto-Upgrade across all maps
+-- ANIME ADVENTURES: UNIFIED RAYFIELD HUB (v3.4)
+-- Fixes in v3.4:
+--   • Single-Pocket Tight Clustering: Packs all units into ONE compact area
+--     right beside your chosen Path % (e.g. 20%), sorted closest-first
+--   • Strict All-Map Path Discovery: Uses consecutive numbered path nodes
+--     (1, 2, 3...) + live enemy movement trail (removes bad invisible-part scan)
+--   • Out-of-Bounds & Roof Guard: Locks raycasts to road elevation (roadY ± 3)
+--     and verifies unobstructed line-of-sight to the road before placing
+--   • Live 3D Path Marker: Shows a visual indicator at your chosen Path %
 -- ============================================================================
 
 local env = (getgenv and getgenv()) or _G
@@ -37,6 +37,7 @@ env.AA_UnifiedHub_InstanceId = InstanceId
 local ScriptAlive = true
 local ActiveConnections = {}
 local RayfieldInstance = nil
+local PathMarkerPart = nil
 
 local function isInstanceAlive()
     return ScriptAlive and (env.AA_UnifiedHub_InstanceId == InstanceId)
@@ -47,6 +48,19 @@ local function trackConnection(conn)
         table.insert(ActiveConnections, conn)
     end
     return conn
+end
+
+local function destroyPathMarker()
+    if PathMarkerPart then
+        pcall(function()
+            PathMarkerPart:Destroy()
+        end)
+        PathMarkerPart = nil
+    end
+    local existing = workspace:FindFirstChild("AA_SmartPathMarker")
+    if existing then
+        pcall(function() existing:Destroy() end)
+    end
 end
 
 -- ============================================================================
@@ -90,10 +104,11 @@ local Config = {
     MacroEnabled = false,
     MacroMode = "Smart Path %",
     SelectedMacroName = "default_macro",
-    PathPercent = 45,
-    PathSideOffset = 5.0,
+    PathPercent = 20,
+    PathSideOffset = 4.5,
+    ShowPathMarker = true,
     SmartCliffSearch = true,
-    CliffSearchRadius = 28,
+    CliffSearchRadius = 16,
     MaxUnitsPerSlot = 3,
     AutoPlace = true,
     AutoUpgrade = true,
@@ -129,6 +144,8 @@ local function killAndUnloadScript()
     Config.AutoInventoryPortal = false
     Config.MacroEnabled = false
     Config.AutoCaptcha = false
+
+    destroyPathMarker()
 
     for _, conn in ipairs(ActiveConnections) do
         pcall(function()
@@ -1073,7 +1090,7 @@ local function runEventsLoop()
 end
 
 -- ============================================================================
--- 6. MACRO RECORDER (RED/GREEN + MINUTES TIMER) & ALL-MAP SMART PATH PLACEMENT
+-- 6. MACRO RECORDER (RED/GREEN + MINUTES TIMER) & SINGLE-AREA SMART PATH
 -- ============================================================================
 local recordStartTime = 0
 local lastRecordedDurationSec = 0
@@ -1087,6 +1104,8 @@ local learnedUnitUUIDs = {}
 local cachedMapWaypoints = nil
 local cachedPathSourceLabel = "Scanning..."
 local lastMapScanTime = 0
+local liveEnemyTrail = {}
+local trackedEnemyModel = nil
 
 local RecordIndicatorLabel = nil
 local MacroStatusLabel = nil
@@ -1177,7 +1196,7 @@ local function loadMacroFromJSON(macroName)
         RecordedActions = {}
         lastRecordedDurationSec = 0
         updateRecordIndicator()
-        updateMacroStatus("Ready (All-Map Smart Path %)")
+        updateMacroStatus("Ready (Single-Area Smart Path %)")
         return false
     end
 
@@ -1305,176 +1324,196 @@ local function countMyPlacedUnits()
 end
 
 -- ============================================================================
--- UNIVERSAL 4-LAYER ALL-MAP PATH DISCOVERY
+-- LIVE ENEMY TRAIL RECORDER (BACKUP FOR CUSTOM/EVENT MAPS WITHOUT NUMBERED NODES)
 -- ============================================================================
-local function orderPointsNearestNeighbor(points, startHint)
-    if #points <= 2 then return points end
+local function sampleLiveEnemyPath()
+    if not isInActiveMatch() then return end
+    local enemiesFolder = workspace:FindFirstChild("_ENEMIES") or workspace:FindFirstChild("Enemies")
+    if not enemiesFolder then return end
 
-    local remaining = {}
-    for _, p in ipairs(points) do
-        table.insert(remaining, p)
-    end
-
-    -- Start from point closest to startHint, or the point with maximum distance from centroid
-    local startIndex = 1
-    if startHint then
-        local bestD = math.huge
-        for i, p in ipairs(remaining) do
-            local d = (p - startHint).Magnitude
-            if d < bestD then
-                bestD = d
-                startIndex = i
-            end
-        end
-    else
-        local sum = Vector3.zero
-        for _, p in ipairs(remaining) do sum += p end
-        local center = sum / #remaining
-        local maxD = -1
-        for i, p in ipairs(remaining) do
-            local d = (p - center).Magnitude
-            if d > maxD then
-                maxD = d
-                startIndex = i
-            end
+    if not trackedEnemyModel or not trackedEnemyModel.Parent then
+        local candidates = enemiesFolder:GetChildren()
+        if #candidates > 0 then
+            -- Pick the first enemy that spawned so it traces 0% -> 100% cleanly
+            trackedEnemyModel = candidates[1]
         end
     end
 
-    local ordered = { table.remove(remaining, startIndex) }
-    while #remaining > 0 do
-        local last = ordered[#ordered]
-        local bestIdx, bestDist = 1, math.huge
-        for i, cand in ipairs(remaining) do
-            local d = (cand - last).Magnitude
-            if d < bestDist then
-                bestDist = d
-                bestIdx = i
+    if trackedEnemyModel and trackedEnemyModel.Parent then
+        local pos = trackedEnemyModel:GetPivot().Position
+        local lastPt = liveEnemyTrail[#liveEnemyTrail]
+        if not lastPt or (pos - lastPt).Magnitude >= 2.5 then
+            if not lastPt or (pos - lastPt).Magnitude < 120 then
+                table.insert(liveEnemyTrail, pos)
             end
         end
-        table.insert(ordered, table.remove(remaining, bestIdx))
     end
-
-    return ordered
 end
 
-local function discoverUniversalMapWaypoints()
+-- ============================================================================
+-- STRICT VALIDATED ALL-MAP PATH DISCOVERY (NO RANDOM INVISIBLE PARTS)
+-- ============================================================================
+local function validateWaypointChain(orderedPoints, playerPos)
+    if not orderedPoints or #orderedPoints < 2 then return false end
+
+    -- Must be within the playable map near the player (never 1000+ studs away outside map)
+    if playerPos then
+        local minDistToPlayer = math.huge
+        for _, pt in ipairs(orderedPoints) do
+            local d = (pt - playerPos).Magnitude
+            if d < minDistToPlayer then minDistToPlayer = d end
+        end
+        if minDistToPlayer > 550 then
+            return false
+        end
+    end
+
+    -- Consecutive nodes must form a continuous road (no wild 300+ stud jumps across skybox)
+    for i = 1, #orderedPoints - 1 do
+        local stepDist = (orderedPoints[i + 1] - orderedPoints[i]).Magnitude
+        if stepDist > 260 then
+            return false
+        end
+    end
+
+    return true
+end
+
+local function discoverStrictMapWaypoints()
+    local hrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+    local playerPos = hrp and hrp.Position or nil
+
     local searchRoots = {}
     if workspace:FindFirstChild("_MAP") then table.insert(searchRoots, workspace._MAP) end
     if workspace:FindFirstChild("Map") then table.insert(searchRoots, workspace.Map) end
     table.insert(searchRoots, workspace)
 
-    local spawnHint, baseHint
-    for _, root in ipairs(searchRoots) do
-        for _, obj in ipairs(root:GetDescendants()) do
-            if obj:IsA("BasePart") then
-                local n = obj.Name:lower()
-                if not spawnHint and (n:find("enemyspawn") or n:find("mobspawn") or n == "start" or n:find("portal_spawn") or n:find("spawner")) then
-                    spawnHint = obj.Position
-                elseif not baseHint and (n == "base" or n == "goal" or n == "end" or n:find("nexus") or n:find("crystal") or n:find("core")) then
-                    baseHint = obj.Position
-                end
-            end
-        end
-        if spawnHint and baseHint then break end
-    end
-
-    -- LAYER 1: Explicit Path / Waypoints / Nodes / Route folders (works on Story, Infinite, Raid, Legend)
-    local namedCandidates = {}
-    for _, root in ipairs(searchRoots) do
-        for _, obj in ipairs(root:GetDescendants()) do
-            if obj:IsA("Folder") or obj:IsA("Model") then
-                local n = obj.Name:lower()
-                if n == "path" or n == "paths" or n == "waypoints" or n == "nodes" or n == "route" or n:find("path") or n:find("waypoint") then
-                    local pts = {}
-                    local hasNumbers = false
-                    for idx, child in ipairs(obj:GetChildren()) do
-                        if child:IsA("BasePart") then
-                            local num = tonumber(child.Name:match("%d+"))
-                            if num then hasNumbers = true end
-                            table.insert(pts, { index = num or idx, pos = child.Position })
-                        end
-                    end
-                    if #pts >= 2 then
-                        if hasNumbers then
-                            table.sort(pts, function(a, b) return a.index < b.index end)
-                            local ordered = {}
-                            for _, item in ipairs(pts) do table.insert(ordered, item.pos) end
-                            table.insert(namedCandidates, ordered)
-                        else
-                            local raw = {}
-                            for _, item in ipairs(pts) do table.insert(raw, item.pos) end
-                            table.insert(namedCandidates, orderPointsNearestNeighbor(raw, spawnHint))
-                        end
-                    end
-                end
-            end
-        end
-        if #namedCandidates > 0 then break end
-    end
-
-    table.sort(namedCandidates, function(a, b) return #a > #b end)
-    if namedCandidates[1] and #namedCandidates[1] >= 2 then
-        return namedCandidates[1], "Named Path (" .. #namedCandidates[1] .. " nodes)"
-    end
-
-    -- LAYER 2: Invisible (Transparency == 1, CanCollide == false) waypoint-part clusters
-    -- Covers Event maps (Summer Hunt, Misty Village), Portals, and obfuscated folders
-    local invisibleClusters = {}
+    -- 1. Strict Sequential Numbered Waypoints (1, 2, 3...) — native to Anime Adventures maps
+    local validChains = {}
     for _, root in ipairs(searchRoots) do
         for _, container in ipairs(root:GetDescendants()) do
             if container:IsA("Folder") or container:IsA("Model") then
-                local invisParts = {}
+                local numbered = {}
+                local maxIdx = 0
                 for _, child in ipairs(container:GetChildren()) do
-                    if child:IsA("BasePart") and child.Transparency >= 0.95 and not child.CanCollide then
-                        if child.Size.Magnitude <= 25 then
-                            table.insert(invisParts, child.Position)
+                    if child:IsA("BasePart") or child:IsA("Attachment") then
+                        local numStr = child.Name:match("^(%d+)$")
+                            or child.Name:match("^[Ww]aypoint[%s_%-]*(%d+)$")
+                            or child.Name:match("^[Nn]ode[%s_%-]*(%d+)$")
+                            or child.Name:match("^[Pp]oint[%s_%-]*(%d+)$")
+                        local idx = tonumber(numStr)
+                        if idx and idx >= 1 and idx <= 200 then
+                            local pos = child:IsA("BasePart") and child.Position or child.WorldPosition
+                            numbered[idx] = pos
+                            if idx > maxIdx then maxIdx = idx end
                         end
                     end
                 end
-                if #invisParts >= 3 and #invisParts <= 80 then
-                    table.insert(invisibleClusters, invisParts)
+
+                -- Require sequential 1, 2, 3... with at least 3 consecutive points
+                if maxIdx >= 3 and numbered[1] and numbered[2] and numbered[3] then
+                    local chain = {}
+                    for i = 1, maxIdx do
+                        if numbered[i] then
+                            table.insert(chain, numbered[i])
+                        else
+                            break
+                        end
+                    end
+                    if #chain >= 3 and validateWaypointChain(chain, playerPos) then
+                        table.insert(validChains, chain)
+                    end
                 end
             end
         end
-        if #invisibleClusters > 0 then break end
+        if #validChains > 0 then break end
     end
 
-    table.sort(invisibleClusters, function(a, b) return #a > #b end)
-    if invisibleClusters[1] and #invisibleClusters[1] >= 3 then
-        local ordered = orderPointsNearestNeighbor(invisibleClusters[1], spawnHint)
-        return ordered, "Auto-Detected Nodes (" .. #ordered .. " pts)"
+    table.sort(validChains, function(a, b) return #a > #b end)
+    if validChains[1] then
+        return validChains[1], "Map Nodes (" .. #validChains[1] .. " pts)"
     end
 
-    -- LAYER 3: Enemy Spawner / Portal to Base / Goal vector (covers linear & arena maps)
-    if spawnHint and baseHint and (spawnHint - baseHint).Magnitude > 8 then
-        return { spawnHint, baseHint }, "Spawn -> Base Vector"
+    -- 2. Live Enemy Trail (for custom/event maps without numbered nodes)
+    if #liveEnemyTrail >= 3 and validateWaypointChain(liveEnemyTrail, playerPos) then
+        return liveEnemyTrail, "Live Enemy Path (" .. #liveEnemyTrail .. " pts)"
     end
 
-    -- LAYER 4: Universal Combat-Zone Fallback (Infinity Mansion rooms & custom stages)
-    local hrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
-    local center = hrp and hrp.Position or Vector3.new(0, 5, 0)
-    return {
-        center + Vector3.new(-14, 0, -10),
-        center + Vector3.new(0, 0, -14),
-        center + Vector3.new(14, 0, -10)
-    }, "Universal Combat Zone"
+    -- 3. Validated Spawner -> Base inside _MAP
+    local spawnPos, basePos
+    local mapRoot = workspace:FindFirstChild("_MAP") or workspace:FindFirstChild("Map") or workspace
+    for _, obj in ipairs(mapRoot:GetDescendants()) do
+        if obj:IsA("BasePart") then
+            local n = obj.Name:lower()
+            if not spawnPos and (n:find("enemyspawn") or n:find("mobspawn") or n == "spawn" or n:find("portal_spawn")) then
+                if not playerPos or (obj.Position - playerPos).Magnitude < 450 then
+                    spawnPos = obj.Position
+                end
+            elseif not basePos and (n == "base" or n == "goal" or n == "end" or n:find("nexus") or n:find("crystal")) then
+                if not playerPos or (obj.Position - playerPos).Magnitude < 450 then
+                    basePos = obj.Position
+                end
+            end
+        end
+    end
+
+    if spawnPos and basePos and (spawnPos - basePos).Magnitude > 10 and (spawnPos - basePos).Magnitude < 450 then
+        return { spawnPos, basePos }, "Spawn -> Base"
+    end
+
+    return nil, "Waiting for Wave / Path..."
 end
 
 local function getActiveMapWaypoints()
-    if not cachedMapWaypoints or #cachedMapWaypoints < 2 or (os.clock() - lastMapScanTime) > 8 then
-        cachedMapWaypoints, cachedPathSourceLabel = discoverUniversalMapWaypoints()
+    if not cachedMapWaypoints or #cachedMapWaypoints < 2 or (os.clock() - lastMapScanTime) > 3 then
+        cachedMapWaypoints, cachedPathSourceLabel = discoverStrictMapWaypoints()
         lastMapScanTime = os.clock()
     end
     return cachedMapWaypoints, cachedPathSourceLabel
 end
 
+-- ============================================================================
+-- VISUAL 3D MARKER AT EXACT CHOSEN PATH %
+-- ============================================================================
+local function updateSmartPathMarker(targetPos)
+    if not isInstanceAlive() or not Config.ShowPathMarker or not isInActiveMatch() or not targetPos then
+        destroyPathMarker()
+        return
+    end
+
+    if not PathMarkerPart or not PathMarkerPart.Parent then
+        destroyPathMarker()
+        local marker = Instance.new("Part")
+        marker.Name = "AA_SmartPathMarker"
+        marker.Shape = Enum.PartType.Cylinder
+        marker.Size = Vector3.new(0.4, 7.5, 7.5)
+        marker.Material = Enum.Material.Neon
+        marker.Color = Color3.fromRGB(0, 225, 255)
+        marker.Transparency = 0.45
+        marker.Anchored = true
+        marker.CanCollide = false
+        marker.CanTouch = false
+        marker.CanQuery = false
+        marker.Parent = workspace
+        PathMarkerPart = marker
+    end
+
+    PathMarkerPart.CFrame = CFrame.new(targetPos + Vector3.new(0, 0.35, 0)) * CFrame.Angles(0, 0, math.rad(90))
+end
+
+-- ============================================================================
+-- SINGLE-AREA TIGHT POCKET PLACEMENT + OUT-OF-BOUNDS & ROOF GUARD
+-- ============================================================================
 local function buildPlacementRaycastParams()
     local rayParams = RaycastParams.new()
     rayParams.FilterType = Enum.RaycastFilterType.Exclude
     local excludeList = {}
     local unitsFolder = workspace:FindFirstChild("_UNITS") or workspace:FindFirstChild("Units")
     if unitsFolder then table.insert(excludeList, unitsFolder) end
+    local enemiesFolder = workspace:FindFirstChild("_ENEMIES") or workspace:FindFirstChild("Enemies")
+    if enemiesFolder then table.insert(excludeList, enemiesFolder) end
     if LocalPlayer.Character then table.insert(excludeList, LocalPlayer.Character) end
+    if PathMarkerPart then table.insert(excludeList, PathMarkerPart) end
     rayParams.FilterDescendantsInstances = excludeList
     return rayParams
 end
@@ -1482,7 +1521,7 @@ end
 local function isPositionOccupiedByUnit(pos, minSpacing)
     local unitsFolder = workspace:FindFirstChild("_UNITS") or workspace:FindFirstChild("Units")
     if not unitsFolder then return false end
-    local spacing = minSpacing or 2.8
+    local spacing = minSpacing or 3.1
     for _, unitModel in ipairs(unitsFolder:GetChildren()) do
         if (unitModel:GetPivot().Position - pos).Magnitude < spacing then
             return true
@@ -1494,133 +1533,153 @@ end
 local function isRoadPartName(part)
     if not part then return true end
     local n = part.Name:lower()
-    if n:find("path") or n:find("road") or n:find("track") or n:find("waypoint") or n:find("water") or n:find("lava") then
+    if n:find("path") or n:find("road") or n:find("track") or n:find("waypoint") or n:find("water") or n:find("lava") or n:find("void") or n:find("barrier") or n:find("border") then
         return true
     end
     if part.Parent then
         local pn = part.Parent.Name:lower()
-        if pn == "path" or pn == "paths" or pn == "road" then
+        if pn == "path" or pn == "paths" or pn == "road" or pn == "waypoints" then
             return true
         end
     end
     return false
 end
 
-local function findElevatedCliffPosition(centerPos, searchRadius, copyIndex)
-    local rayParams = buildPlacementRaycastParams()
-    local baseRay = workspace:Raycast(centerPos + Vector3.new(0, 12, 0), Vector3.new(0, -30, 0), rayParams)
-    local roadY = baseRay and baseRay.Position.Y or centerPos.Y
+local function hasClearLineToRoad(unitGroundPos, roadPoint, rayParams)
+    local fromPos = unitGroundPos + Vector3.new(0, 2.2, 0)
+    local toPos = roadPoint + Vector3.new(0, 2.2, 0)
+    local dir = toPos - fromPos
+    if dir.Magnitude < 0.5 then return true end
 
-    local validCliffSpots = {}
-    for radius = 4, searchRadius, 4 do
-        local angleStep = math.max(18, math.floor(360 / (radius * 1.5)))
-        for angleDeg = 0, 345, angleStep do
-            local rad = math.rad(angleDeg)
-            local sampleXZ = centerPos + Vector3.new(math.cos(rad) * radius, 0, math.sin(rad) * radius)
-            local hit = workspace:Raycast(Vector3.new(sampleXZ.X, roadY + 35, sampleXZ.Z), Vector3.new(0, -45, 0), rayParams)
-
-            if hit and hit.Instance and hit.Instance.CanCollide and not isRoadPartName(hit.Instance) then
-                local heightDiff = hit.Position.Y - roadY
-                local isFlatTop = hit.Normal.Y >= 0.92
-                local partName = hit.Instance.Name:lower()
-                local isExplicitHill = partName:find("hill") or partName:find("cliff") or partName:find("high")
-
-                if isFlatTop and (heightDiff >= 3.2 or isExplicitHill) and heightDiff <= 35 then
-                    if not isPositionOccupiedByUnit(hit.Position, 2.8) then
-                        table.insert(validCliffSpots, {
-                            pos = hit.Position,
-                            dist = (Vector2.new(hit.Position.X, hit.Position.Z) - Vector2.new(centerPos.X, centerPos.Z)).Magnitude,
-                            priority = isExplicitHill and 0 or 1
-                        })
-                    end
-                end
-            end
-        end
+    local wallHit = workspace:Raycast(fromPos, dir, rayParams)
+    -- If a solid wall blocks the view between the unit and the road, it is outside the map or behind a wall
+    if wallHit and wallHit.Instance and wallHit.Instance.CanCollide and not isRoadPartName(wallHit.Instance) then
+        return false
     end
-
-    if #validCliffSpots > 0 then
-        table.sort(validCliffSpots, function(a, b)
-            if a.priority ~= b.priority then return a.priority < b.priority end
-            return a.dist < b.dist
-        end)
-        local chosenPos = validCliffSpots[math.min(copyIndex, #validCliffSpots)].pos
-        return CFrame.new(chosenPos), true
-    end
-    return nil, false
+    return true
 end
 
-local function findValidOffRoadGroundPosition(centerPos, forwardDir, attemptSeed)
-    local rayParams = buildPlacementRaycastParams()
-    local rightDir = forwardDir:Cross(Vector3.new(0, 1, 0))
-    if rightDir.Magnitude < 0.01 then
-        rightDir = Vector3.new(1, 0, 0)
-    else
-        rightDir = rightDir.Unit
+local function getExactPointAtPathPercent(waypoints, percent)
+    if not waypoints or #waypoints < 2 then return nil, nil end
+
+    local segmentLengths = {}
+    local totalLength = 0
+    for i = 1, #waypoints - 1 do
+        local dist = (waypoints[i + 1] - waypoints[i]).Magnitude
+        segmentLengths[i] = dist
+        totalLength += dist
     end
 
-    local offsets = { Config.PathSideOffset, Config.PathSideOffset + 2.5, Config.PathSideOffset + 5.0, 3.5, 9.5 }
-    local alongShifts = { 0, 2.5, -2.5, 5.0, -5.0, 7.5, -7.5 }
+    if totalLength < 1 then
+        return waypoints[1], Vector3.new(0, 0, -1)
+    end
 
-    for _, shift in ipairs(alongShifts) do
-        for _, dist in ipairs(offsets) do
-            for _, side in ipairs({ 1, -1 }) do
-                local adjustedSide = ((attemptSeed % 2 == 0) and side or -side)
-                local candidateXZ = centerPos + (rightDir * (dist * adjustedSide)) + (forwardDir * shift)
-                local hit = workspace:Raycast(candidateXZ + Vector3.new(0, 24, 0), Vector3.new(0, -48, 0), rayParams)
+    local targetDistance = totalLength * (math.clamp(percent, 0, 100) / 100)
+    local accumulated = 0
+    local pointOnPath = waypoints[#waypoints]
+    local forwardDir = (waypoints[#waypoints] - waypoints[#waypoints - 1]).Unit
 
-                if hit and hit.Instance and hit.Instance.CanCollide and hit.Normal.Y >= 0.92 then
-                    if not isRoadPartName(hit.Instance) and not isPositionOccupiedByUnit(hit.Position, 2.8) then
-                        return CFrame.new(hit.Position)
-                    end
-                end
-            end
+    for i = 1, #segmentLengths do
+        local segLen = segmentLengths[i]
+        if accumulated + segLen >= targetDistance then
+            local alpha = (segLen > 0) and ((targetDistance - accumulated) / segLen) or 0
+            pointOnPath = waypoints[i]:Lerp(waypoints[i + 1], alpha)
+            forwardDir = (waypoints[i + 1] - waypoints[i]).Unit
+            break
         end
+        accumulated += segLen
     end
 
-    local fallbackHit = workspace:Raycast(centerPos + (rightDir * Config.PathSideOffset) + Vector3.new(0, 20, 0), Vector3.new(0, -40, 0), rayParams)
-    return CFrame.new(fallbackHit and fallbackHit.Position or centerPos)
+    return pointOnPath, forwardDir
 end
 
-local function getCFrameAtPathPercentage(waypoints, percent, attemptSeed, isHillUnit)
-    local pointOnPath, forwardDir
-    if not waypoints or #waypoints < 2 then
-        local hrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
-        pointOnPath = hrp and hrp.Position or Vector3.new(0, 5, 0)
-        forwardDir = Vector3.new(0, 0, -1)
+local function findBestPocketPositionAtPoint(pointOnPath, forwardDir, isHillUnit)
+    local rayParams = buildPlacementRaycastParams()
+
+    -- Find exact road floor elevation right at the chosen % mark
+    local roadFloorHit = workspace:Raycast(pointOnPath + Vector3.new(0, 6, 0), Vector3.new(0, -16, 0), rayParams)
+    local roadY = roadFloorHit and roadFloorHit.Position.Y or pointOnPath.Y
+    local exactRoadAnchor = Vector3.new(pointOnPath.X, roadY, pointOnPath.Z)
+
+    updateSmartPathMarker(exactRoadAnchor)
+
+    local flatDir = Vector3.new(forwardDir.X, 0, forwardDir.Z)
+    if flatDir.Magnitude < 0.01 then
+        flatDir = Vector3.new(0, 0, -1)
     else
-        local segmentLengths = {}
-        local totalLength = 0
-        for i = 1, #waypoints - 1 do
-            local dist = (waypoints[i + 1] - waypoints[i]).Magnitude
-            segmentLengths[i] = dist
-            totalLength += dist
-        end
-
-        local targetDistance = totalLength * (math.clamp(percent, 0, 100) / 100)
-        local accumulated = 0
-        pointOnPath = waypoints[#waypoints]
-        forwardDir = (waypoints[#waypoints] - waypoints[#waypoints - 1]).Unit
-
-        for i = 1, #segmentLengths do
-            local segLen = segmentLengths[i]
-            if accumulated + segLen >= targetDistance then
-                local alpha = (segLen > 0) and ((targetDistance - accumulated) / segLen) or 0
-                pointOnPath = waypoints[i]:Lerp(waypoints[i + 1], alpha)
-                forwardDir = (waypoints[i + 1] - waypoints[i]).Unit
-                break
-            end
-            accumulated += segLen
-        end
+        flatDir = flatDir.Unit
     end
+    local rightDir = flatDir:Cross(Vector3.new(0, 1, 0)).Unit
 
+    local candidates = {}
+
+    -- 1. If Hill/Cliff unit, search for elevated cliff pads within Config.CliffSearchRadius (16 studs)
     if isHillUnit and Config.SmartCliffSearch then
-        local cliffCFrame, foundCliff = findElevatedCliffPosition(pointOnPath, Config.CliffSearchRadius, attemptSeed)
-        if foundCliff and cliffCFrame then
-            return cliffCFrame, true
+        for radius = 4, Config.CliffSearchRadius, 3 do
+            for angleDeg = 0, 340, 20 do
+                local rad = math.rad(angleDeg)
+                local sampleXZ = exactRoadAnchor + Vector3.new(math.cos(rad) * radius, 0, math.sin(rad) * radius)
+                local hit = workspace:Raycast(Vector3.new(sampleXZ.X, roadY + 20, sampleXZ.Z), Vector3.new(0, -24, 0), rayParams)
+
+                if hit and hit.Instance and hit.Instance.CanCollide and hit.Normal.Y >= 0.94 and not isRoadPartName(hit.Instance) then
+                    local heightDiff = hit.Position.Y - roadY
+                    if heightDiff >= 3.2 and heightDiff <= 18.0 then
+                        if not isPositionOccupiedByUnit(hit.Position, 3.1) then
+                            table.insert(candidates, {
+                                pos = hit.Position,
+                                dist = (hit.Position - exactRoadAnchor).Magnitude,
+                                isCliff = true
+                            })
+                        end
+                    end
+                end
+            end
+        end
+
+        if #candidates > 0 then
+            table.sort(candidates, function(a, b) return a.dist < b.dist end)
+            return CFrame.new(candidates[1].pos), true
         end
     end
 
-    return findValidOffRoadGroundPosition(pointOnPath, forwardDir, attemptSeed), false
+    -- 2. Single-Area Ground Pocket right beside the chosen Path % (e.g. 20%)
+    -- Searches tightly within ±10 studs along the road and 3.8..12.5 studs off the road edge
+    local sideDistances = { Config.PathSideOffset, Config.PathSideOffset + 2.5, Config.PathSideOffset + 5.0, Config.PathSideOffset + 7.5, 3.8 }
+    local alongOffsets = { 0, 2.5, -2.5, 5.0, -5.0, 7.5, -7.5, 10.0, -10.0 }
+
+    for _, along in ipairs(alongOffsets) do
+        for _, sideDist in ipairs(sideDistances) do
+            for _, sideSign in ipairs({ 1, -1 }) do
+                local testXZ = exactRoadAnchor + (rightDir * (sideDist * sideSign)) + (flatDir * along)
+                -- Start raycast ONLY 6 studs above roadY so roofs/ceilings/trees are NEVER hit
+                local hit = workspace:Raycast(Vector3.new(testXZ.X, roadY + 6, testXZ.Z), Vector3.new(0, -12, 0), rayParams)
+
+                if hit and hit.Instance and hit.Instance.CanCollide and hit.Normal.Y >= 0.95 then
+                    local elevDiff = math.abs(hit.Position.Y - roadY)
+                    -- Must be on the playable ground next to the road (within ±2.8 studs of road height)
+                    if elevDiff <= 2.8 and not isRoadPartName(hit.Instance) then
+                        if not isPositionOccupiedByUnit(hit.Position, 3.1) then
+                            if hasClearLineToRoad(hit.Position, exactRoadAnchor, rayParams) then
+                                table.insert(candidates, {
+                                    pos = hit.Position,
+                                    dist = (hit.Position - exactRoadAnchor).Magnitude,
+                                    isCliff = false
+                                })
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    if #candidates > 0 then
+        -- Sort closest-first so EVERY unit clusters tightly in ONE pocket right at the chosen %
+        table.sort(candidates, function(a, b) return a.dist < b.dist end)
+        return CFrame.new(candidates[1].pos), false
+    end
+
+    return nil, false
 end
 
 local function detectUnitPlacementType(slotContainer)
@@ -1711,7 +1770,8 @@ local function placeViaHotbarKeyAndClick(slotIndex, worldPos)
     local cam = workspace.CurrentCamera
     if not key or not cam then return false end
 
-    cam.CFrame = CFrame.lookAt(worldPos + Vector3.new(0, 28, 12), worldPos)
+    -- Look straight down from 18 studs above the exact verified ground spot so camera never hits walls
+    cam.CFrame = CFrame.lookAt(worldPos + Vector3.new(0, 18, 2), worldPos)
     task.wait(0.08)
     local screenPt = cam:WorldToViewportPoint(worldPos)
 
@@ -1862,8 +1922,6 @@ local function runRecordedPlayback()
     end
 end
 
-local placementAttemptSeed = 0
-
 local function runSmartPathPlacement()
     if not isInstanceAlive() then return end
     local c2s = getEndpoints()
@@ -1872,10 +1930,18 @@ local function runSmartPathPlacement()
         return
     end
 
+    local waypoints, pathSource = getActiveMapWaypoints()
+    if not waypoints or #waypoints < 2 then
+        updateMacroStatus("Locking onto map road (" .. pathSource .. ")...")
+        return
+    end
+
+    local pointOnPath, forwardDir = getExactPointAtPathPercent(waypoints, Config.PathPercent)
+    if not pointOnPath then return end
+
     if Config.AutoPlace then
         local spawnRemote = c2s:FindFirstChild("spawn_unit") or c2s:FindFirstChild("request_spawn_unit")
         local equippedUnits = getEquippedUnitsInfo()
-        local waypoints, pathSource = getActiveMapWaypoints()
 
         for slotIdx, unitInfo in ipairs(equippedUnits) do
             if not isInstanceAlive() or not Config.MacroEnabled then return end
@@ -1883,38 +1949,42 @@ local function runSmartPathPlacement()
             smartPlacedCounts[uuid] = smartPlacedCounts[uuid] or 0
 
             if smartPlacedCounts[uuid] < Config.MaxUnitsPerSlot then
-                placementAttemptSeed += 1
-                local spawnCFrame, placedOnCliff = getCFrameAtPathPercentage(
-                    waypoints,
-                    Config.PathPercent,
-                    placementAttemptSeed,
+                local spawnCFrame, placedOnCliff = findBestPocketPositionAtPoint(
+                    pointOnPath,
+                    forwardDir,
                     unitInfo.isHill
                 )
 
-                updateMacroStatus(string.format(
-                    "%s | %d%% Slot %d (%d/%d)...",
-                    pathSource,
-                    Config.PathPercent,
-                    slotIdx,
-                    smartPlacedCounts[uuid],
-                    Config.MaxUnitsPerSlot
-                ))
-
-                if invokeSpawnUnitVerified(spawnRemote, unitInfo, spawnCFrame) then
-                    smartPlacedCounts[uuid] += 1
+                if not spawnCFrame then
+                    updateMacroStatus(string.format("No clear off-road ground near %d%% (%s)", Config.PathPercent, pathSource))
+                else
                     updateMacroStatus(string.format(
-                        "Placed at %d%% (%s) — Slot %d (%d/%d) [%s]",
-                        Config.PathPercent,
+                        "%s | %d%% Pocket — Slot %d (%d/%d)...",
                         pathSource,
+                        Config.PathPercent,
                         slotIdx,
                         smartPlacedCounts[uuid],
-                        Config.MaxUnitsPerSlot,
-                        placedOnCliff and "Cliff" or "Ground"
+                        Config.MaxUnitsPerSlot
                     ))
-                    task.wait(0.25)
+
+                    if invokeSpawnUnitVerified(spawnRemote, unitInfo, spawnCFrame) then
+                        smartPlacedCounts[uuid] += 1
+                        updateMacroStatus(string.format(
+                            "Clustered at %d%% (%s) — Slot %d (%d/%d) [%s]",
+                            Config.PathPercent,
+                            pathSource,
+                            slotIdx,
+                            smartPlacedCounts[uuid],
+                            Config.MaxUnitsPerSlot,
+                            placedOnCliff and "Cliff" or "Ground"
+                        ))
+                        task.wait(0.25)
+                    end
                 end
             end
         end
+    else
+        findBestPocketPositionAtPoint(pointOnPath, forwardDir, false)
     end
 
     if Config.AutoUpgrade and getCurrentWave() <= Config.MaxUpgradeWave then
@@ -1968,6 +2038,8 @@ local function checkReplayScreen()
                 if Config.AutoReplay then
                     smartPlacedCounts = {}
                     cachedMapWaypoints = nil
+                    liveEnemyTrail = {}
+                    trackedEnemyModel = nil
                     PlaybackStepIndex = 1
                     PlaybackStartTime = 0
                     MatchStartTime = os.clock()
@@ -1982,6 +2054,12 @@ end
 
 local function runMatchLoop()
     while isInstanceAlive() do
+        if isInActiveMatch() then
+            sampleLiveEnemyPath()
+        else
+            destroyPathMarker()
+        end
+
         if Config.MacroEnabled and not isRecording and isInActiveMatch() and not solvingCaptcha then
             if Config.MacroMode == "Recorded JSON" then
                 runRecordedPlayback()
@@ -1995,6 +2073,8 @@ local function runMatchLoop()
                 end
             end
             checkReplayScreen()
+        elseif not Config.MacroEnabled then
+            destroyPathMarker()
         end
         task.wait(Config.MacroLoopDelay)
     end
@@ -2017,9 +2097,9 @@ local Rayfield = loadstring(game:HttpGet("https://sirius.menu/rayfield"))()
 if not isInstanceAlive() then return end
 
 local Window = Rayfield:CreateWindow({
-    Name = "Anime Adventures | Unified Hub (v3.3)",
-    LoadingTitle = "Anime Adventures Suite v3.3",
-    LoadingSubtitle = "All-Map Universal Smart Path • Auto-Upgrade • Clean Macro",
+    Name = "Anime Adventures | Unified Hub (v3.4)",
+    LoadingTitle = "Anime Adventures Suite v3.4",
+    LoadingSubtitle = "Single-Area Clustered Smart Path • Out-of-Bounds Guard • Auto-Upgrade",
     ConfigurationSaving = {
         Enabled = true,
         FolderName = "AA_Unified_Hub",
@@ -2312,6 +2392,7 @@ PlayMacroToggleRef = MacroTab:CreateToggle({
             MatchStartTime = os.clock()
             updateMacroStatus("Playing (" .. Config.MacroMode .. ")")
         else
+            destroyPathMarker()
             updateMacroStatus("Stopped")
         end
     end
@@ -2404,7 +2485,23 @@ MacroTab:CreateSlider({
     Suffix = "% of Path",
     CurrentValue = Config.PathPercent,
     Flag = "PathPercent",
-    Callback = function(Value) Config.PathPercent = Value end
+    Callback = function(Value)
+        Config.PathPercent = Value
+        if Config.MacroEnabled and cachedMapWaypoints then
+            local pt = getExactPointAtPathPercent(cachedMapWaypoints, Value)
+            if pt then updateSmartPathMarker(pt) end
+        end
+    end
+})
+
+MacroTab:CreateToggle({
+    Name = "Show Live 3D Marker at Path %",
+    CurrentValue = Config.ShowPathMarker,
+    Flag = "ShowPathMarker",
+    Callback = function(Value)
+        Config.ShowPathMarker = Value
+        if not Value then destroyPathMarker() end
+    end
 })
 
 MacroTab:CreateSlider({
