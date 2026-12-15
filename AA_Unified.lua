@@ -1,14 +1,14 @@
 -- ============================================================================
--- ANIME ADVENTURES: UNIFIED RAYFIELD HUB (v2.4)
--- Changes in v2.4:
---   • Added "Force Hard Client Crash (Closes Roblox Immediately)" toggle in Security & Captcha
---   • Uses game:Shutdown() + recursive task.spawn memory exhaustion to close frozen clients
---   • Unflagged toggle so it never auto-triggers on rejoin reload
+-- ANIME ADVENTURES: UNIFIED RAYFIELD HUB (v2.5)
+-- Fixes in v2.5:
+--   • Fixed isInLobby() check (no longer fooled by lobby _MAP/_UNITS folders)
+--   • Turning "Auto-TP & Farm Summer Event" ON immediately teleports to
+--     workspace.enel_ship._summereventp (with exact F9 coordinate fallback)
+--   • Automatically selects Find Match / Play Here & solves CaptchaWindow
 -- ============================================================================
 
 local env = (getgenv and getgenv()) or _G
 
--- Kill any older running instance immediately so Delta rejoin / re-exec never duplicates
 if type(env.AA_UnifiedHub_Kill) == "function" then
     pcall(env.AA_UnifiedHub_Kill)
     task.wait(0.15)
@@ -25,10 +25,10 @@ local LocalPlayer = Players.LocalPlayer
 local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
 
 local LOBBY_PLACE_ID = 8304191830
+local SUMMER_POD_FALLBACK_POS = Vector3.new(23016.24, 1024.72, -108423.27)
 local MACRO_FOLDER = "AA_Unified_Hub/Macros"
 local GITHUB_RAW_URL = "https://raw.githubusercontent.com/K4is3l/aa_unifieda/refs/heads/main/AA_Unified.lua"
 
--- Instance lifecycle tracking
 local InstanceId = tostring(os.clock()) .. "_" .. tostring(math.random(100000, 999999))
 env.AA_UnifiedHub_InstanceId = InstanceId
 local ScriptAlive = true
@@ -114,7 +114,6 @@ local Config = {
 
 local isRecording = false
 
--- Master Kill / Cleanup Function (Unloads script cleanly without crashing Roblox)
 local function killAndUnloadScript()
     if not ScriptAlive then return end
     ScriptAlive = false
@@ -165,7 +164,6 @@ end
 
 env.AA_UnifiedHub_Kill = killAndUnloadScript
 
--- Hard Client Crash Function (Forces Roblox app to terminate so Delta/auto-rejoin relaunches)
 local function forceHardClientCrash()
     pcall(function()
         game:Shutdown()
@@ -294,8 +292,26 @@ local function sendDiscordWebhook(title, description, colorDecimal, fields, ping
 end
 
 -- ============================================================================
--- 3. INPUT & GUI INTERACTION HELPERS
+-- 3. INPUT, PLACE DETECTION & GUI HELPERS
 -- ============================================================================
+local function isInLobby()
+    if game.PlaceId == LOBBY_PLACE_ID then
+        return true
+    end
+    if workspace:FindFirstChild("enel_ship") or workspace:FindFirstChild("_LOBBIES") or PlayerGui:FindFirstChild("LeftUI_test") then
+        return true
+    end
+    return false
+end
+
+local function isInActiveMatch()
+    if isInLobby() then
+        return false
+    end
+    local wavesGui = PlayerGui:FindFirstChild("Waves", true)
+    return (wavesGui ~= nil) or (workspace:FindFirstChild("_MAP") ~= nil)
+end
+
 local function isGuiActuallyVisible(guiObj)
     if not guiObj or not guiObj:IsA("GuiObject") or not guiObj.Visible then
         return false
@@ -516,7 +532,7 @@ local function initCaptchaWatcher()
 end
 
 -- ============================================================================
--- 5. LOBBY: AUTO-TP TO AREA & AUTO-FIND TEAM
+-- 5. TELEPORT HELPERS & LOBBY MATCHMAKING
 -- ============================================================================
 local function getEndpoints()
     local endpoints = ReplicatedStorage:FindFirstChild("endpoints")
@@ -528,33 +544,41 @@ local function isAnyEventActive()
     return Config.SummerEnabled or Config.MistyEnabled or Config.MansionEnabled or Config.AutoInventoryPortal
 end
 
-local function teleportToPart(targetPart)
-    if not isInstanceAlive() or not targetPart then return end
+local function teleportToCFrame(targetCFrame, touchPart)
+    if not isInstanceAlive() then return false end
     local character = LocalPlayer.Character or LocalPlayer.CharacterAdded:Wait()
-    local hrp = character:WaitForChild("HumanoidRootPart")
-    local humanoid = character:FindFirstChildOfClass("Humanoid")
+    local hrp = character and character:FindFirstChild("HumanoidRootPart") or character:WaitForChild("HumanoidRootPart", 5)
+    if not hrp then return false end
 
+    local humanoid = character:FindFirstChildOfClass("Humanoid")
     hrp.AssemblyLinearVelocity = Vector3.zero
-    hrp.CFrame = CFrame.new(targetPart.Position + Vector3.new(0, 3.3, 0))
+    hrp.CFrame = targetCFrame
 
     if humanoid then
         pcall(function()
-            humanoid:MoveTo(targetPart.Position + Vector3.new(0.5, 3.3, 0.5))
+            humanoid:MoveTo(targetCFrame.Position + Vector3.new(0.4, 0, 0.4))
         end)
     end
 
-    if firetouchinterest then
+    if touchPart and firetouchinterest then
         local bodyParts = { hrp, character:FindFirstChild("LowerTorso"), character:FindFirstChild("Torso") }
         for _, bp in ipairs(bodyParts) do
             if bp and bp:IsA("BasePart") then
                 pcall(function()
-                    firetouchinterest(bp, targetPart, 0)
+                    firetouchinterest(bp, touchPart, 0)
                     task.wait(0.05)
-                    firetouchinterest(bp, targetPart, 1)
+                    firetouchinterest(bp, touchPart, 1)
                 end)
             end
         end
     end
+
+    return true
+end
+
+local function teleportToPart(targetPart)
+    if not targetPart then return false end
+    return teleportToCFrame(CFrame.new(targetPart.Position + Vector3.new(0, 3.3, 0)), targetPart)
 end
 
 local function findTargetPod(zoneKeyword)
@@ -613,7 +637,7 @@ end
 
 local function runLobbyLoop()
     while isInstanceAlive() do
-        if Config.LobbyEnabled and not isAnyEventActive() and not solvingCaptcha then
+        if Config.LobbyEnabled and isInLobby() and not isAnyEventActive() and not solvingCaptcha then
             local pod = findTargetPod(Config.TargetZone)
             if pod then
                 teleportToPart(pod)
@@ -629,10 +653,10 @@ local function runLobbyLoop()
 end
 
 -- ============================================================================
--- 5B. EVENTS ENGINE: COMBINED AUTO-TP TO enel_ship._summereventp + FARM LOOP
+-- 5B. EVENTS ENGINE: IMMEDIATE AUTO-TP TO enel_ship._summereventp + FARM LOOP
 -- ============================================================================
 local EventStatusLabel = nil
-local summerActionLock = false
+local summerStepRunning = false
 
 local function updateEventStatus(text)
     if not isInstanceAlive() then return end
@@ -691,15 +715,28 @@ local function clickPortalPromptChoice(choiceText)
 end
 
 local function teleportToSummerPortalNow()
+    -- 1. Primary: Exact path workspace.enel_ship._summereventp
     local enelShip = workspace:FindFirstChild("enel_ship")
-    local summerPod = enelShip and enelShip:FindFirstChild("_summereventp") or workspace:FindFirstChild("_summereventp", true)
+    local summerPod = (enelShip and enelShip:FindFirstChild("_summereventp")) or workspace:FindFirstChild("_summereventp", true)
 
     if summerPod and summerPod:IsA("BasePart") then
-        teleportToPart(summerPod)
-        updateEventStatus("Summer Event — TP'd to enel_ship._summereventp")
-        return true
+        local ok = teleportToPart(summerPod)
+        if ok then
+            updateEventStatus("Summer Event — TP'd to enel_ship._summereventp")
+            return true
+        end
     end
 
+    -- 2. Secondary: Exact coordinates from F9 screenshot if part hasn't streamed in yet
+    if isInLobby() then
+        local ok = teleportToCFrame(CFrame.new(SUMMER_POD_FALLBACK_POS), nil)
+        if ok then
+            updateEventStatus("Summer Event — TP'd to enel_ship coords")
+            return true
+        end
+    end
+
+    -- 3. Tertiary: HUD EventTeleport button
     local leftUI = PlayerGui:FindFirstChild("LeftUI_test")
     local buttons = leftUI and leftUI:FindFirstChild("Buttons")
     local eventTpBtn = buttons and buttons:FindFirstChild("EventTeleport")
@@ -709,7 +746,7 @@ local function teleportToSummerPortalNow()
         return true
     end
 
-    updateEventStatus("Summer Event — _summereventp not found in Lobby")
+    updateEventStatus("Summer Event — Waiting for Lobby...")
     return false
 end
 
@@ -787,42 +824,28 @@ local function executePortalQueueMode(eventLabel, queueMode, levelIdentifier)
         end
     end
 
-    local c2s = getEndpoints()
-    if c2s and levelIdentifier then
-        local mmRemote = c2s:FindFirstChild("request_matchmaking") or c2s:FindFirstChild("request_join_lobby")
-        if mmRemote then
-            pcall(function()
-                if mmRemote:IsA("RemoteFunction") then
-                    mmRemote:InvokeServer(levelIdentifier, queueMode ~= "Play Here")
-                elseif mmRemote:IsA("RemoteEvent") then
-                    mmRemote:FireServer(levelIdentifier, queueMode ~= "Play Here")
-                end
-            end)
-        end
-    end
-
     return false
 end
 
-local function isInActiveMatch()
-    return (workspace:FindFirstChild("_MAP") ~= nil) or (workspace:FindFirstChild("_UNITS") ~= nil)
-end
-
 local function executeSummerEventStep()
-    if not isInstanceAlive() or summerActionLock or solvingCaptcha or not Config.SummerEnabled then return end
-    if isInActiveMatch() then return end
+    if not isInstanceAlive() or summerStepRunning or solvingCaptcha or not Config.SummerEnabled then return end
+    if not isInLobby() then return end
 
-    summerActionLock = true
-    if isPortalPromptVisible() then
-        executePortalQueueMode("Summer Event", Config.SummerQueueMode, "summer_hunt")
-    elseif teleportToSummerPortalNow() then
-        task.wait(0.85)
-        if isInstanceAlive() and Config.SummerEnabled then
+    summerStepRunning = true
+    local ok, err = pcall(function()
+        if isPortalPromptVisible() then
             executePortalQueueMode("Summer Event", Config.SummerQueueMode, "summer_hunt")
+        elseif teleportToSummerPortalNow() then
+            task.wait(0.9)
+            if isInstanceAlive() and Config.SummerEnabled then
+                executePortalQueueMode("Summer Event", Config.SummerQueueMode, "summer_hunt")
+            end
         end
+    end)
+    if not ok then
+        updateEventStatus("Summer Event Error: " .. tostring(err))
     end
-    task.wait(1.5)
-    summerActionLock = false
+    summerStepRunning = false
 end
 
 local function openAndStartInventoryPortal()
@@ -958,18 +981,18 @@ end
 local function runEventsLoop()
     while isInstanceAlive() do
         if not solvingCaptcha then
-            local inMatch = isInActiveMatch()
+            local inLobby = isInLobby()
 
             if Config.SummerEnabled then
-                if not inMatch then
+                if inLobby then
                     executeSummerEventStep()
-                    task.wait(1.5)
+                    task.wait(2.0)
                 else
                     handleSummerWaveCards()
                 end
 
             elseif Config.MistyEnabled then
-                if not inMatch then
+                if inLobby then
                     if isPortalPromptVisible() then
                         executePortalQueueMode("Misty Village", Config.MistyQueueMode, "misty_village")
                         task.wait(2.5)
@@ -981,7 +1004,7 @@ local function runEventsLoop()
                 end
 
             elseif Config.MansionEnabled then
-                if not inMatch then
+                if inLobby then
                     if isPortalPromptVisible() then
                         executePortalQueueMode("Infinity Mansion", Config.MansionQueueMode, "infinity_mansion")
                         task.wait(2.5)
@@ -993,13 +1016,13 @@ local function runEventsLoop()
                 end
 
             elseif Config.AutoInventoryPortal then
-                if not inMatch then
+                if inLobby then
                     openAndStartInventoryPortal()
                     task.wait(4.0)
                 end
             end
         end
-        task.wait(1.2)
+        task.wait(1.0)
     end
 end
 
@@ -1551,9 +1574,9 @@ local Rayfield = loadstring(game:HttpGet("https://sirius.menu/rayfield"))()
 if not isInstanceAlive() then return end
 
 local Window = Rayfield:CreateWindow({
-    Name = "Anime Adventures | Unified Hub (v2.4)",
-    LoadingTitle = "Anime Adventures Suite v2.4",
-    LoadingSubtitle = "Anti-Duplicate Guard • Clean Kill Toggle • Hard Client Crash Toggle",
+    Name = "Anime Adventures | Unified Hub (v2.5)",
+    LoadingTitle = "Anime Adventures Suite v2.5",
+    LoadingSubtitle = "Fixed Instant Summer Pod TP • Anti-Duplicate Guard • Crash Toggle",
     ConfigurationSaving = {
         Enabled = true,
         FolderName = "AA_Unified_Hub",
@@ -1581,7 +1604,7 @@ EventsTab:CreateToggle({
             Config.MansionEnabled = false
             Config.AutoInventoryPortal = false
             Config.LobbyEnabled = false
-            updateEventStatus("Summer Event Active (" .. Config.SummerQueueMode .. ")")
+            updateEventStatus("Summer Event Active — Teleporting to pod...")
             task.spawn(executeSummerEventStep)
         else
             updateEventStatus("Summer Event Stopped")
