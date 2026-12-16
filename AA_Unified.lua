@@ -1,5 +1,5 @@
 -- ============================================================================
--- ANIME ADVENTURES: UNIFIED RAYFIELD HUB (v4.4 — FULL MACRO & MAPS SUITE)
+-- ANIME ADVENTURES: UNIFIED RAYFIELD HUB (v4.5 — EXPANDED UI + FULL MACRO & MAPS SUITE)
 -- ============================================================================
 
 local env = (getgenv and getgenv()) or _G
@@ -163,7 +163,11 @@ local Config = {
     WebhookURL = "",
     NotifyMatchEnd = true,
     NotifyCaptcha = true,
-    PingUserID = ""
+    PingUserID = "",
+
+    -- UI Sizing
+    UIScale = 1.1,
+    ExpandUIWindow = true
 }
 
 local MapAssignments = {
@@ -3012,6 +3016,60 @@ for _, container in ipairs({ CoreGui, PlayerGui }) do
     if RayfieldScreenGui then break end
 end
 
+local resizingRayfieldMain = false
+local function applyRayfieldWindowScale()
+    if not RayfieldScreenGui then return end
+    local mainFrame = RayfieldScreenGui:FindFirstChild("Main")
+    if not mainFrame or not mainFrame:IsA("Frame") then return end
+
+    local scaleVal = math.clamp(tonumber(Config.UIScale) or 1.1, 0.8, 1.6)
+    local uiScaleObj = mainFrame:FindFirstChild("HubCustomUIScale")
+    if not uiScaleObj then
+        uiScaleObj = Instance.new("UIScale")
+        uiScaleObj.Name = "HubCustomUIScale"
+        uiScaleObj.Parent = mainFrame
+    end
+    uiScaleObj.Scale = scaleVal
+
+    if Config.ExpandUIWindow and mainFrame.Size.Y.Offset >= 220 then
+        local cam = workspace.CurrentCamera
+        local vp = cam and cam.ViewportSize or Vector2.new(1280, 720)
+        local maxW = math.max(480, math.floor((vp.X * 0.88) / scaleVal))
+        local maxH = math.max(280, math.floor((vp.Y * 0.84) / scaleVal))
+        local targetW = math.clamp(620, 480, maxW)
+        local targetH = math.clamp(410, 280, maxH)
+
+        if math.abs(mainFrame.Size.X.Offset - targetW) > 4 or math.abs(mainFrame.Size.Y.Offset - targetH) > 4 then
+            resizingRayfieldMain = true
+            mainFrame.Size = UDim2.new(0, targetW, 0, targetH)
+            if mainFrame.AnchorPoint.X == 0.5 and mainFrame.AnchorPoint.Y == 0.5 then
+                mainFrame.Position = UDim2.new(0.5, 0, 0.5, 0)
+            end
+            task.defer(function()
+                resizingRayfieldMain = false
+            end)
+        end
+    end
+end
+
+if RayfieldScreenGui then
+    local mainFrame = RayfieldScreenGui:FindFirstChild("Main")
+    if mainFrame and mainFrame:IsA("Frame") then
+        trackConnection(mainFrame:GetPropertyChangedSignal("Size"):Connect(function()
+            if resizingRayfieldMain then return end
+            task.defer(applyRayfieldWindowScale)
+        end))
+    end
+    local cam = workspace.CurrentCamera
+    if cam then
+        trackConnection(cam:GetPropertyChangedSignal("ViewportSize"):Connect(function()
+            applyRayfieldWindowScale()
+        end))
+    end
+    task.defer(applyRayfieldWindowScale)
+    task.delay(0.4, applyRayfieldWindowScale)
+end
+
 -- ============================================================================
 -- TAB 1: HOME (STATUS, STATS & QUICK ACTIONS — NO ANNOUNCEMENTS)
 -- ============================================================================
@@ -3617,6 +3675,40 @@ LobbyTab:CreateDropdown({
 -- ============================================================================
 local SystemTab = Window:CreateTab("Webhook & System", 4483362458)
 
+SystemTab:CreateSection("UI Size & Scale")
+
+SystemTab:CreateToggle({
+    Name = "Expanded Window Size",
+    CurrentValue = Config.ExpandUIWindow,
+    Flag = "ExpandUIWindow",
+    Callback = function(Value)
+        Config.ExpandUIWindow = Value
+        if not Value and RayfieldScreenGui then
+            local mainFrame = RayfieldScreenGui:FindFirstChild("Main")
+            if mainFrame and mainFrame:IsA("Frame") and mainFrame.Size.Y.Offset >= 220 then
+                resizingRayfieldMain = true
+                mainFrame.Size = UDim2.new(0, 475, 0, 260)
+                task.defer(function() resizingRayfieldMain = false end)
+            end
+        else
+            applyRayfieldWindowScale()
+        end
+    end
+})
+
+SystemTab:CreateSlider({
+    Name = "UI Scale",
+    Range = { 0.8, 1.6 },
+    Increment = 0.05,
+    Suffix = "x",
+    CurrentValue = Config.UIScale,
+    Flag = "UIScale",
+    Callback = function(Value)
+        Config.UIScale = math.clamp(tonumber(Value) or 1.1, 0.8, 1.6)
+        applyRayfieldWindowScale()
+    end
+})
+
 SystemTab:CreateSection("Discord Webhook")
 WebhookStatusLabel = SystemTab:CreateLabel("Webhook Status: Idle")
 
@@ -3803,6 +3895,7 @@ task.spawn(runAutoLobbyLoop)
 task.spawn(runMatchLoop)
 
 Rayfield:LoadConfiguration()
+applyRayfieldWindowScale()
 Config.Paused = false
 Config.RecordMacroEnabled = false
 setAutoPlaceEnabled(true)
