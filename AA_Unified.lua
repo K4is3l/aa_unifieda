@@ -1,5 +1,5 @@
 -- ============================================================================
--- ANIME ADVENTURES: UNIFIED RAYFIELD HUB (v4.5 — EXPANDED UI + FULL MACRO & MAPS SUITE)
+-- ANIME ADVENTURES: UNIFIED RAYFIELD HUB (v4.6 — AUTO VOTE START + CARD VOTE CONFIRM)
 -- ============================================================================
 
 local env = (getgenv and getgenv()) or _G
@@ -117,6 +117,7 @@ local Config = {
     AutoUpgrade = true,
     AutoReplay = true,
     AutoSummerCards = true,
+    AutoVoteStart = true,
     AutoCaptcha = true,
     AutoExecuteOnTeleport = true,
 
@@ -1033,8 +1034,108 @@ local function selectStageAndStart()
     end
 end
 
+local lastVoteStartClickTime = 0
+local lastCardVoteClickTime = 0
+
+local function getGuiButtonCleanText(btn)
+    if not btn or not btn:IsA("GuiButton") then return "" end
+    local raw = btn:IsA("TextButton") and btn.Text or ""
+    if raw:gsub("%s+", "") == "" then
+        for _, child in ipairs(btn:GetDescendants()) do
+            if child:IsA("TextLabel") and isGuiActuallyVisible(child) and child.Text:gsub("%s+", "") ~= "" then
+                raw = child.Text
+                break
+            end
+        end
+    end
+    return raw:gsub("^%s+", ""):gsub("%s+$", ""):lower()
+end
+
+local function handleAutoVoteStart()
+    if not isInstanceAlive() or Config.Paused or not Config.AutoVoteStart or not isInActiveMatch() then return end
+    if (os.clock() - lastVoteStartClickTime) < 1.2 then return end
+
+    local voteStartLabel = nil
+    for _, obj in ipairs(PlayerGui:GetDescendants()) do
+        if obj:IsA("TextLabel") and isGuiActuallyVisible(obj) then
+            local lower = obj.Text:lower()
+            if lower:find("vote start") then
+                voteStartLabel = obj
+                break
+            end
+        end
+    end
+
+    if not voteStartLabel then return end
+
+    local yesButton = nil
+    local container = voteStartLabel.Parent
+    for _ = 1, 4 do
+        if not container or container == PlayerGui or container:IsA("ScreenGui") then break end
+        for _, desc in ipairs(container:GetDescendants()) do
+            if desc:IsA("GuiButton") and isGuiActuallyVisible(desc) then
+                local btnText = getGuiButtonCleanText(desc)
+                local btnName = desc.Name:lower()
+                if btnText == "yes" or (btnText == "" and btnName == "yes") then
+                    yesButton = desc
+                    break
+                end
+            end
+        end
+        if yesButton then break end
+        container = container.Parent
+    end
+
+    if yesButton then
+        lastVoteStartClickTime = os.clock()
+        clickGuiButton(yesButton)
+        local c2s = getEndpoints()
+        if c2s then
+            local voteRemote = c2s:FindFirstChild("vote_start") or c2s:FindFirstChild("request_vote_start")
+            if voteRemote then
+                pcall(function()
+                    if voteRemote:IsA("RemoteFunction") then voteRemote:InvokeServer(true)
+                    elseif voteRemote:IsA("RemoteEvent") then voteRemote:FireServer(true) end
+                end)
+            end
+        end
+        if updateInGameStatus then
+            updateInGameStatus("Auto-Voted Yes to Start Match")
+        end
+    end
+end
+
+local function findVisibleCardVoteButton(referenceCardBtn)
+    if referenceCardBtn then
+        local container = referenceCardBtn.Parent
+        for _ = 1, 5 do
+            if not container or container == PlayerGui or container:IsA("ScreenGui") then break end
+            for _, desc in ipairs(container:GetDescendants()) do
+                if desc:IsA("GuiButton") and isGuiActuallyVisible(desc) then
+                    local txt = getGuiButtonCleanText(desc)
+                    if txt == "vote" then
+                        return desc
+                    end
+                end
+            end
+            container = container.Parent
+        end
+    end
+
+    for _, obj in ipairs(PlayerGui:GetDescendants()) do
+        if obj:IsA("GuiButton") and isGuiActuallyVisible(obj) then
+            local txt = getGuiButtonCleanText(obj)
+            if txt == "vote" then
+                return obj
+            end
+        end
+    end
+    return nil
+end
+
 local function handleSummerWaveCards()
-    if not isInstanceAlive() or Config.Paused or not Config.AutoSummerCards then return end
+    if not isInstanceAlive() or Config.Paused or not Config.AutoSummerCards or not isInActiveMatch() then return end
+    if (os.clock() - lastCardVoteClickTime) < 1.0 then return end
 
     local cardButtons = {}
     for _, obj in ipairs(PlayerGui:GetDescendants()) do
@@ -1068,9 +1169,23 @@ local function handleSummerWaveCards()
     end
 
     if #cardButtons >= 2 then
+        lastCardVoteClickTime = os.clock()
         table.sort(cardButtons, function(a, b) return a.score > b.score end)
-        clickGuiButton(cardButtons[1].btn)
-        task.wait(1.5)
+        local chosenCard = cardButtons[1].btn
+        clickGuiButton(chosenCard)
+        task.wait(0.2)
+
+        local voteBtn = findVisibleCardVoteButton(chosenCard)
+        if voteBtn then
+            clickGuiButton(voteBtn)
+            task.wait(0.22)
+            if isGuiActuallyVisible(voteBtn) then
+                clickGuiButton(voteBtn)
+            end
+            if updateInGameStatus then
+                updateInGameStatus("Picked Summer Card & Clicked Vote")
+            end
+        end
     end
 end
 
@@ -2887,9 +3002,6 @@ local function runAutoLobbyLoop()
             if not inLobby then
                 macroEquipDoneThisLobby = false
                 updateLobbyStatus("In Defense Stage")
-                if Config.AutoSummerCards then
-                    handleSummerWaveCards()
-                end
             else
                 if Config.EquipMacroUnits and not macroEquipDoneThisLobby then
                     macroEquipDoneThisLobby = true
@@ -2980,6 +3092,20 @@ local function runMatchLoop()
             updateInGameStatus("PAUSED")
         end
         task.wait(Config.MacroLoopDelay)
+    end
+end
+
+local function runMatchPromptsLoop()
+    while isInstanceAlive() do
+        if not Config.Paused and not solvingCaptcha and isInActiveMatch() then
+            if Config.AutoVoteStart then
+                handleAutoVoteStart()
+            end
+            if Config.AutoSummerCards then
+                handleSummerWaveCards()
+            end
+        end
+        task.wait(0.3)
     end
 end
 
@@ -3469,6 +3595,15 @@ AutoPlayTab:CreateToggle({
 })
 
 AutoPlayTab:CreateToggle({
+    Name = "Auto-Vote Start Match",
+    CurrentValue = Config.AutoVoteStart,
+    Flag = "AutoVoteStart",
+    Callback = function(Value)
+        Config.AutoVoteStart = Value
+    end
+})
+
+AutoPlayTab:CreateToggle({
     Name = "Auto-Pick Summer Wave Cards",
     CurrentValue = Config.AutoSummerCards,
     Flag = "AutoSummerCards",
@@ -3827,6 +3962,7 @@ local function countActiveFeatures()
         Config.AutoPlace,
         Config.AutoUpgrade,
         Config.AutoReplay,
+        Config.AutoVoteStart,
         Config.AutoSummerCards,
         Config.AutoCaptcha,
         Config.AutoExecuteOnTeleport,
@@ -3893,6 +4029,7 @@ task.spawn(initCaptchaWatcher)
 task.spawn(initMacroRecorderHook)
 task.spawn(runAutoLobbyLoop)
 task.spawn(runMatchLoop)
+task.spawn(runMatchPromptsLoop)
 
 Rayfield:LoadConfiguration()
 applyRayfieldWindowScale()
