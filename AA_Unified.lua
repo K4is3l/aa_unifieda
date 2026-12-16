@@ -1,5 +1,5 @@
 -- ============================================================================
--- ANIME ADVENTURES: UNIFIED RAYFIELD HUB (v4.3 — CLEAN TABS & HOME DASHBOARD)
+-- ANIME ADVENTURES: UNIFIED RAYFIELD HUB (v4.4 — FULL MACRO & MAPS SUITE)
 -- ============================================================================
 
 local env = (getgenv and getgenv()) or _G
@@ -23,8 +23,46 @@ local LocalPlayer = Players.LocalPlayer
 local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
 
 local SUMMER_POD_FALLBACK_POS = Vector3.new(23016.24, 1024.72, -108423.27)
+local ROOT_FOLDER = "AA_Unified_Hub"
 local MACRO_FOLDER = "AA_Unified_Hub/Macros"
+local MAP_ASSIGN_FILE = "AA_Unified_Hub/MacroMapAssignments.json"
 local GITHUB_RAW_URL = "https://raw.githubusercontent.com/K4is3l/aa_unifieda/refs/heads/main/AA_Unified.lua"
+
+local STORY_MAPS_LIST = {
+    "Planet Greenie",
+    "Walled City",
+    "Snowy Town",
+    "Sand Village",
+    "Navy Bay",
+    "Fiend City",
+    "Spirit World",
+    "Ant Kingdom",
+    "Magic Town",
+    "Haunted Academy",
+    "Magic Hills",
+    "Space Center",
+    "Alien Spaceship",
+    "Fabled Kingdom",
+    "Ruined City",
+    "Puppet Island",
+    "Virtual Dungeon",
+    "Snowy Kingdom",
+    "Dungeon Throne",
+    "Mountain Temple",
+    "Rain Village",
+    "Shibuya District"
+}
+
+local OTHER_MAPS_LIST = {
+    "Summer Event",
+    "Misty Village",
+    "Infinity Mansion",
+    "Explosion Mage Portal",
+    "Sky Island Portal",
+    "Cursed Womb",
+    "Hero Association",
+    "Entertainment District"
+}
 
 local InstanceId = tostring(os.clock()) .. "_" .. tostring(math.random(100000, 999999))
 env.AA_UnifiedHub_InstanceId = InstanceId
@@ -61,7 +99,6 @@ local function destroyPathMarker()
     end
 end
 
--- Smooth FPS tracker
 trackConnection(RunService.RenderStepped:Connect(function(dt)
     if dt and dt > 0 then
         local instantFps = 1 / dt
@@ -83,9 +120,19 @@ local Config = {
     AutoCaptcha = true,
     AutoExecuteOnTeleport = true,
 
+    -- Macro Settings
+    SelectedMacroName = "--",
+    MacroNameInput = "",
+    ImportMacroInput = "",
+    RecordMacroEnabled = false,
+    PlayMacroEnabled = false,
+    EquipMacroUnits = false,
+    PlayMacroBy = "Money", -- "Money", "Time", "Wave"
+    UseMacroMaps = false,
+
     -- Lobby & Event Settings
-    ActiveFarmMode = "Summer Event",   -- "Summer Event", "Misty Village", "Infinity Mansion", "Standard Lobby", "Inventory Portal", "Stage Only (No Lobby TP)"
-    QueueMode = "Find Match",          -- "Find Match", "Play Here", "Find Match -> Play Here"
+    ActiveFarmMode = "Summer Event",
+    QueueMode = "Find Match",
     QueueFallbackDelay = 8,
     SummerCardStrategy = "Highest SummerPearls %",
     MistyTimePriority = "Prioritize Night",
@@ -99,9 +146,7 @@ local Config = {
     MinTeamPlayers = 1,
     MaxTeamPlayers = 4,
 
-    -- Smart Path & Macro Settings
-    PlacementMode = "Smart Path %",   -- "Smart Path %", "Auto (JSON -> Path)", "Recorded JSON"
-    SelectedMacroName = "default_macro",
+    -- Smart Path Settings
     PathPercent = 20,
     PathFallbackStep = 5,
     PathSideOffset = 4.5,
@@ -110,7 +155,7 @@ local Config = {
     CliffSearchRadius = 20,
     SlotMaxUnits = { 3, 1, 3, 3, 1, 1 },
     MaxUpgradeWave = 15,
-    MacroLoopDelay = 0.85,
+    MacroLoopDelay = 0.75,
 
     -- Captcha & Webhook
     CaptchaDelay = 0.5,
@@ -121,12 +166,16 @@ local Config = {
     PingUserID = ""
 }
 
-local isRecording = false
+local MapAssignments = {
+    Story = {},
+    Infinite = {},
+    Other = {}
+}
 
 local function killAndUnloadScript()
     if not ScriptAlive then return end
     ScriptAlive = false
-    isRecording = false
+    Config.RecordMacroEnabled = false
     Config.Paused = true
 
     destroyPathMarker()
@@ -247,6 +296,25 @@ local function getHttpRequestFunction()
         or request
 end
 
+local function httpFetchText(url)
+    local reqFunc = getHttpRequestFunction()
+    if reqFunc then
+        local ok, res = pcall(function()
+            return reqFunc({ Url = url, Method = "GET" })
+        end)
+        if ok and res and res.Body and res.Body ~= "" then
+            return res.Body
+        end
+    end
+    local ok, body = pcall(function()
+        return game:HttpGet(url)
+    end)
+    if ok and body and body ~= "" then
+        return body
+    end
+    return nil
+end
+
 local function sendDiscordWebhook(title, description, colorDecimal, fields, pingContent)
     if not isInstanceAlive() or not Config.WebhookEnabled then return false end
     local url = tostring(Config.WebhookURL or ""):gsub("%s+", "")
@@ -297,26 +365,8 @@ local function sendDiscordWebhook(title, description, colorDecimal, fields, ping
 end
 
 local function serverHopPublic()
-    local reqFunc = getHttpRequestFunction()
     local url = string.format("https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=Asc&limit=100", game.PlaceId)
-    local rawBody = nil
-
-    if reqFunc then
-        local ok, res = pcall(function()
-            return reqFunc({ Url = url, Method = "GET" })
-        end)
-        if ok and res and res.Body then
-            rawBody = res.Body
-        end
-    end
-
-    if not rawBody then
-        local ok, res = pcall(function()
-            return game:HttpGet(url)
-        end)
-        if ok then rawBody = res end
-    end
-
+    local rawBody = httpFetchText(url)
     if not rawBody then return false end
 
     local ok, decoded = pcall(function()
@@ -1020,74 +1070,10 @@ local function handleSummerWaveCards()
     end
 end
 
-local function runAutoLobbyLoop()
-    while isInstanceAlive() do
-        if not Config.Paused and not solvingCaptcha then
-            local inLobby = isInLobby()
-            local mode = Config.ActiveFarmMode
-
-            if not inLobby then
-                updateLobbyStatus("In Defense Stage")
-                if Config.AutoSummerCards then
-                    handleSummerWaveCards()
-                end
-            else
-                if mode == "Summer Event" then
-                    executeSummerEventStep(false)
-                    task.wait(2.0)
-
-                elseif mode == "Misty Village" then
-                    if isPortalPromptVisible() then
-                        executePortalQueueMode("Misty Village", Config.QueueMode)
-                        task.wait(2.5)
-                    elseif teleportToKeywordPortal("misty", "Misty Village") then
-                        task.wait(0.85)
-                        executePortalQueueMode("Misty Village", Config.QueueMode)
-                        task.wait(2.5)
-                    end
-
-                elseif mode == "Infinity Mansion" then
-                    if isPortalPromptVisible() then
-                        executePortalQueueMode("Infinity Mansion", Config.QueueMode)
-                        task.wait(2.5)
-                    elseif teleportToKeywordPortal("mansion", "Infinity Mansion") then
-                        task.wait(0.85)
-                        executePortalQueueMode("Infinity Mansion", Config.QueueMode)
-                        task.wait(2.5)
-                    end
-
-                elseif mode == "Inventory Portal" then
-                    openAndStartInventoryPortal()
-                    task.wait(4.0)
-
-                elseif mode == "Standard Lobby" then
-                    local pod = findTargetPod(Config.TargetZone)
-                    if pod then
-                        updateLobbyStatus("Standard Lobby — Joining " .. Config.TargetZone)
-                        teleportToPart(pod)
-                        task.wait(0.8)
-                        if isInstanceAlive() and isInLobby() then
-                            selectStageAndStart()
-                        end
-                        task.wait(5.0)
-                    end
-
-                else
-                    updateLobbyStatus("Stage Only Mode — Waiting in Lobby")
-                end
-            end
-        elseif Config.Paused then
-            updateLobbyStatus("PAUSED")
-        end
-        task.wait(1.0)
-    end
-end
-
 -- ============================================================================
--- 6. IN-GAME PLACEMENT, BRIDGE STEP-DOWN, YEN-AWARE DEPLOY & REPLAY
+-- 6. MACRO ENGINE (FILES, YEN-AWARE RECORDER/PLAYBACK, EQUIP, SHARE & MAPS)
 -- ============================================================================
 local recordStartTime = 0
-local lastRecordedDurationSec = 0
 local RecordedActions = {}
 local PlaybackStepIndex = 1
 local PlaybackStartTime = 0
@@ -1095,6 +1081,8 @@ local MatchStartTime = os.clock()
 local TotalRunsCompleted = 0
 local matchEndReported = false
 local wasInMatchLastTick = false
+local macroEquipDoneThisLobby = false
+local lastAutoMappedStage = ""
 
 local activePathPercent = Config.PathPercent
 local crowdedStepAttempts = 0
@@ -1114,8 +1102,17 @@ local lastMapScanTime = 0
 local liveEnemyTrail = {}
 local trackedEnemyModel = nil
 
-local RecordIndicatorLabel = nil
+-- UI Label / Dropdown Refs
 local InGameStatusLabel = nil
+local MacroStateLabel = nil
+local MacroStepProgressLabel = nil
+local MacroStepsListLabel = nil
+local MacroStepsCountLabel = nil
+local OtherMapsAssignedLabel = nil
+local MacroDropdownMain = nil
+local StoryMapDropdowns = {}
+local InfiniteMapDropdowns = {}
+local OtherMapMacroDropdown = nil
 local AutoPlaceToggleAuto = nil
 local AutoPlaceToggleUnits = nil
 local syncingAutoPlaceToggles = false
@@ -1137,6 +1134,759 @@ local function setAutoPlaceEnabled(value, sourceToggle)
     end
 end
 
+local function ensureMacroFolder()
+    if makefolder and isfolder then
+        if not isfolder(ROOT_FOLDER) then makefolder(ROOT_FOLDER) end
+        if not isfolder(MACRO_FOLDER) then makefolder(MACRO_FOLDER) end
+    end
+end
+
+local function sanitizeMacroName(raw)
+    local clean = tostring(raw or ""):gsub("[^%w_%-%s]", ""):gsub("^%s+", ""):gsub("%s+$", "")
+    return clean
+end
+
+local function getSavedMacroFiles()
+    ensureMacroFolder()
+    local names = {}
+    if listfiles then
+        pcall(function()
+            for _, path in ipairs(listfiles(MACRO_FOLDER)) do
+                local fileName = path:match("([^/\\]+)%.json$")
+                if fileName and fileName ~= "" then
+                    table.insert(names, fileName)
+                end
+            end
+        end)
+    end
+    table.sort(names)
+    return names
+end
+
+local function getMacroDropdownOptions(includeNone)
+    local list = {}
+    table.insert(list, includeNone and "None" or "--")
+    for _, name in ipairs(getSavedMacroFiles()) do
+        table.insert(list, name)
+    end
+    return list
+end
+
+local function saveMapAssignmentsToDisk()
+    if not writefile then return end
+    ensureMacroFolder()
+    pcall(function()
+        writefile(MAP_ASSIGN_FILE, HttpService:JSONEncode(MapAssignments))
+    end)
+end
+
+local function loadMapAssignmentsFromDisk()
+    if not readfile or not isfile or not isfile(MAP_ASSIGN_FILE) then return end
+    pcall(function()
+        local decoded = HttpService:JSONDecode(readfile(MAP_ASSIGN_FILE))
+        if type(decoded) == "table" then
+            MapAssignments.Story = type(decoded.Story) == "table" and decoded.Story or {}
+            MapAssignments.Infinite = type(decoded.Infinite) == "table" and decoded.Infinite or {}
+            MapAssignments.Other = type(decoded.Other) == "table" and decoded.Other or {}
+        end
+    end)
+end
+
+local function updateOtherMapsAssignedUI()
+    if not isInstanceAlive() or not OtherMapsAssignedLabel then return end
+    local lines = {}
+    for mapName, macroName in pairs(MapAssignments.Other) do
+        if macroName and macroName ~= "" and macroName ~= "None" and macroName ~= "--" then
+            table.insert(lines, string.format("• %s -> %s", mapName, macroName))
+        end
+    end
+    table.sort(lines)
+    pcall(function()
+        if #lines == 0 then
+            OtherMapsAssignedLabel:Set("Assigned: no maps assigned  (0 rows)")
+        else
+            OtherMapsAssignedLabel:Set(string.format("Assigned (%d rows):\n%s", #lines, table.concat(lines, "\n")))
+        end
+    end)
+end
+
+local function refreshAllMacroDropdowns(selectName)
+    local dashOptions = getMacroDropdownOptions(false)
+    local noneOptions = getMacroDropdownOptions(true)
+
+    if MacroDropdownMain then
+        pcall(function()
+            MacroDropdownMain:Refresh(dashOptions, true)
+            if selectName and selectName ~= "" then
+                MacroDropdownMain:Set({ selectName })
+            end
+        end)
+    end
+
+    for mapName, dd in pairs(StoryMapDropdowns) do
+        pcall(function()
+            dd:Refresh(noneOptions, true)
+            local saved = MapAssignments.Story[mapName]
+            if saved and saved ~= "" then
+                dd:Set({ saved })
+            end
+        end)
+    end
+
+    for mapName, dd in pairs(InfiniteMapDropdowns) do
+        pcall(function()
+            dd:Refresh(noneOptions, true)
+            local saved = MapAssignments.Infinite[mapName]
+            if saved and saved ~= "" then
+                dd:Set({ saved })
+            end
+        end)
+    end
+
+    if OtherMapMacroDropdown then
+        pcall(function()
+            OtherMapMacroDropdown:Refresh(noneOptions, true)
+        end)
+    end
+end
+
+local function updateMacroRunUI(stateOverride)
+    if not isInstanceAlive() then return end
+    local stateText = stateOverride
+    if not stateText then
+        if Config.RecordMacroEnabled then
+            stateText = "• recording"
+        elseif Config.PlayMacroEnabled then
+            stateText = "• playing"
+        else
+            stateText = "• idle"
+        end
+    end
+
+    local totalSteps = #RecordedActions
+    local displayStep = math.min(PlaybackStepIndex, totalSteps)
+    if totalSteps == 0 then displayStep = 0 end
+
+    pcall(function()
+        if MacroStateLabel then
+            MacroStateLabel:Set("Macro: " .. stateText)
+        end
+        if MacroStepProgressLabel then
+            MacroStepProgressLabel:Set(string.format("Step: %d / %d", displayStep, totalSteps))
+        end
+    end)
+end
+
+local function updateMacroStepsPreview()
+    if not isInstanceAlive() then return end
+    local total = #RecordedActions
+    pcall(function()
+        if MacroStepsCountLabel then
+            MacroStepsCountLabel:Set(string.format("Picked macro: %s  (%d rows)", tostring(Config.SelectedMacroName), total))
+        end
+        if MacroStepsListLabel then
+            if total == 0 then
+                MacroStepsListLabel:Set("#  |  Action  |  Unit  |  Tier/Slot  |  Yen\nno steps")
+            else
+                local previewLines = { "#  |  Action  |  Unit  |  Info  |  Yen" }
+                local maxShow = math.min(total, 18)
+                for i = 1, maxShow do
+                    local st = RecordedActions[i]
+                    local act = tostring(st.Action or "Place")
+                    local unitLabel = tostring(st.UnitName or ("Slot " .. tostring(st.SlotIndex or "?")))
+                    if #unitLabel > 14 then unitLabel = unitLabel:sub(1, 14) end
+                    local infoStr = (act == "Upgrade") and ("Lv." .. tostring(st.Tier or "+1"))
+                        or (st.Time and (string.format("%.1fs", st.Time)) or "-")
+                    local yenStr = tostring(math.floor(tonumber(st.Yen) or 0))
+                    table.insert(previewLines, string.format("%d  |  %s  |  %s  |  %s  |  %s", i, act, unitLabel, infoStr, yenStr))
+                end
+                if total > maxShow then
+                    table.insert(previewLines, string.format("... +%d more rows", total - maxShow))
+                end
+                MacroStepsListLabel:Set(table.concat(previewLines, "\n"))
+            end
+        end
+    end)
+    updateMacroRunUI()
+end
+
+local function serializeCFrame(cf)
+    return { cf:GetComponents() }
+end
+
+local function deserializeCFrame(comp)
+    if type(comp) == "table" and #comp == 12 then
+        return CFrame.new(unpack(comp))
+    end
+    return CFrame.new(0, 5, 0)
+end
+
+local function saveMacroToFile(macroName, stepsTable)
+    local cleanName = sanitizeMacroName(macroName)
+    if cleanName == "" or cleanName == "--" or cleanName == "None" then
+        return false, "Enter a valid macro name first"
+    end
+    if not writefile then
+        return false, "Executor lacks writefile API"
+    end
+    ensureMacroFolder()
+    local ok, err = pcall(function()
+        writefile(MACRO_FOLDER .. "/" .. cleanName .. ".json", HttpService:JSONEncode(stepsTable or RecordedActions))
+    end)
+    if not ok then
+        return false, tostring(err)
+    end
+    return true, cleanName
+end
+
+local function loadMacroFromFile(macroName)
+    local cleanName = sanitizeMacroName(macroName)
+    if cleanName == "" or cleanName == "--" or cleanName == "None" then
+        Config.SelectedMacroName = "--"
+        RecordedActions = {}
+        PlaybackStepIndex = 1
+        updateMacroStepsPreview()
+        return false
+    end
+
+    if not readfile or not isfile then
+        return false
+    end
+
+    local filePath = MACRO_FOLDER .. "/" .. cleanName .. ".json"
+    if not isfile(filePath) then
+        RecordedActions = {}
+        PlaybackStepIndex = 1
+        updateMacroStepsPreview()
+        return false
+    end
+
+    local ok, decoded = pcall(function()
+        return HttpService:JSONDecode(readfile(filePath))
+    end)
+
+    if ok and type(decoded) == "table" then
+        Config.SelectedMacroName = cleanName
+        RecordedActions = decoded
+        PlaybackStepIndex = 1
+        PlaybackStartTime = 0
+        updateMacroStepsPreview()
+        return true
+    end
+
+    return false
+end
+
+local function deleteMacroFile(macroName)
+    local cleanName = sanitizeMacroName(macroName)
+    if cleanName == "" or cleanName == "--" or cleanName == "None" then
+        return false
+    end
+    local filePath = MACRO_FOLDER .. "/" .. cleanName .. ".json"
+    if delfile and isfile and isfile(filePath) then
+        pcall(function() delfile(filePath) end)
+    end
+    if Config.SelectedMacroName == cleanName then
+        Config.SelectedMacroName = "--"
+        RecordedActions = {}
+        PlaybackStepIndex = 1
+    end
+    refreshAllMacroDropdowns("--")
+    updateMacroStepsPreview()
+    return true
+end
+
+local function importMacroFromTextOrUrl(rawInput, targetName)
+    local trimmed = tostring(rawInput or ""):gsub("^%s+", ""):gsub("%s+$", "")
+    if trimmed == "" then
+        return false, "Paste macro JSON or a raw URL first"
+    end
+
+    local jsonPayload = trimmed
+    if trimmed:match("^https?://") then
+        local fetched = httpFetchText(trimmed)
+        if not fetched then
+            return false, "Failed to download macro from link"
+        end
+        jsonPayload = fetched
+    end
+
+    local ok, decoded = pcall(function()
+        return HttpService:JSONDecode(jsonPayload)
+    end)
+    if not ok or type(decoded) ~= "table" or #decoded == 0 then
+        return false, "Invalid macro JSON data"
+    end
+
+    local saveName = sanitizeMacroName(targetName)
+    if saveName == "" or saveName == "--" or saveName == "None" then
+        saveName = "imported_" .. tostring(os.time())
+    end
+
+    RecordedActions = decoded
+    PlaybackStepIndex = 1
+    local savedOk, resultMsg = saveMacroToFile(saveName, RecordedActions)
+    if not savedOk then
+        return false, resultMsg
+    end
+
+    Config.SelectedMacroName = saveName
+    refreshAllMacroDropdowns(saveName)
+    updateMacroStepsPreview()
+    return true, saveName
+end
+
+-- ============================================================================
+-- 7. GAME STATE READERS (YEN / MONEY, WAVE, EQUIPPED UNITS, MAP DETECTION)
+-- ============================================================================
+local function updateInGameStatus(text)
+    if not isInstanceAlive() then return end
+    if InGameStatusLabel then
+        pcall(function()
+            InGameStatusLabel:Set("Match Status: " .. text)
+        end)
+    end
+end
+
+local function getCurrentYen()
+    local leaderstats = LocalPlayer:FindFirstChild("leaderstats")
+    if leaderstats then
+        for _, child in ipairs(leaderstats:GetChildren()) do
+            local n = child.Name:lower()
+            if (n:find("money") or n:find("yen") or n:find("cash") or n:find("gold")) and (child:IsA("IntValue") or child:IsA("NumberValue")) then
+                return tonumber(child.Value) or 0
+            end
+        end
+    end
+
+    local spawnUnitsGui = PlayerGui:FindFirstChild("spawn_units")
+    if spawnUnitsGui then
+        for _, lbl in ipairs(spawnUnitsGui:GetDescendants()) do
+            if lbl:IsA("TextLabel") and isGuiActuallyVisible(lbl) then
+                local clean = lbl.Text:gsub(",", ""):gsub("%s+", "")
+                local yenNum = clean:match("^¥?(%d+)$") or clean:match("^(%d+)¥$")
+                if yenNum and tonumber(yenNum) then
+                    return tonumber(yenNum)
+                end
+            end
+        end
+    end
+
+    return 0
+end
+
+local function getCurrentWave()
+    local waveGui = PlayerGui:FindFirstChild("Waves", true) or PlayerGui:FindFirstChild("Wave", true)
+    if waveGui and waveGui:IsA("TextLabel") then
+        return tonumber(waveGui.Text:match("%d+")) or 0
+    end
+    return 0
+end
+
+local function isOwnedByLocalPlayer(unitModel)
+    if not unitModel then return false end
+    local ownerObj = unitModel:FindFirstChild("Owner")
+        or (unitModel:FindFirstChild("_stats") and unitModel._stats:FindFirstChild("owner"))
+        or unitModel:FindFirstChild("_stats")
+
+    if ownerObj then
+        if ownerObj:IsA("ObjectValue") then
+            return ownerObj.Value == LocalPlayer
+        elseif ownerObj:IsA("IntValue") or ownerObj:IsA("NumberValue") then
+            return ownerObj.Value == LocalPlayer.UserId
+        elseif ownerObj:IsA("StringValue") then
+            return ownerObj.Value == LocalPlayer.Name or ownerObj.Value == tostring(LocalPlayer.UserId)
+        end
+    end
+
+    local attrOwner = unitModel:GetAttribute("Owner") or unitModel:GetAttribute("owner")
+    if attrOwner ~= nil then
+        return tostring(attrOwner) == LocalPlayer.Name or tostring(attrOwner) == tostring(LocalPlayer.UserId)
+    end
+    return false
+end
+
+local function countMyPlacedUnits()
+    local unitsFolder = workspace:FindFirstChild("_UNITS") or workspace:FindFirstChild("Units")
+    if not unitsFolder then return 0 end
+    local count = 0
+    for _, model in ipairs(unitsFolder:GetChildren()) do
+        if isOwnedByLocalPlayer(model) then
+            count += 1
+        end
+    end
+    return count
+end
+
+local function isStrictGUID(str)
+    if type(str) ~= "string" then return false end
+    local clean = str:gsub("[{}]", "")
+    return clean:match("^%x%x%x%x%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%x%x%x%x%x%x%x%x$") ~= nil
+end
+
+local function detectUnitPlacementType(slotContainer)
+    if not slotContainer then return false end
+    for _, desc in ipairs(slotContainer:GetDescendants()) do
+        local n = desc.Name:lower()
+        if n:find("hill") or n:find("air") or n:find("cliff") or n:find("ranged") or n:find("hybrid") then
+            return true
+        end
+        if desc:IsA("TextLabel") then
+            local t = desc.Text:lower()
+            if t == "hill" or t == "air" or t == "hybrid" or t:find("cliff") then
+                return true
+            end
+        end
+    end
+    return false
+end
+
+local function getEquippedUnitsInfo()
+    local units, seen = {}, {}
+
+    local spawnUnitsGui = PlayerGui:FindFirstChild("spawn_units")
+    if spawnUnitsGui then
+        local slotFrames = {}
+        local lives = spawnUnitsGui:FindFirstChild("Lives")
+        local frame = lives and lives:FindFirstChild("Frame")
+        local unitsContainer = frame and frame:FindFirstChild("Units")
+
+        if unitsContainer then
+            for _, child in ipairs(unitsContainer:GetChildren()) do
+                if child:IsA("GuiObject") and child.Visible then
+                    table.insert(slotFrames, child)
+                end
+            end
+        else
+            for _, desc in ipairs(spawnUnitsGui:GetDescendants()) do
+                if desc:IsA("GuiButton") and isGuiActuallyVisible(desc) then
+                    table.insert(slotFrames, desc)
+                end
+            end
+        end
+
+        table.sort(slotFrames, function(a, b)
+            if a.LayoutOrder ~= b.LayoutOrder and (a.LayoutOrder > 0 or b.LayoutOrder > 0) then
+                return a.LayoutOrder < b.LayoutOrder
+            end
+            return a.AbsolutePosition.X < b.AbsolutePosition.X
+        end)
+
+        for idx, slotObj in ipairs(slotFrames) do
+            if idx <= 6 then
+                local slotUUID = nil
+                local costVal = nil
+                local unitName = nil
+
+                for _, item in ipairs({ slotObj, unpack(slotObj:GetDescendants()) }) do
+                    if item.GetAttributes then
+                        for k, v in pairs(item:GetAttributes()) do
+                            local s = tostring(v)
+                            if isStrictGUID(s) or (tostring(k):lower():find("uuid") and #s >= 8) then
+                                slotUUID = s
+                            elseif tostring(k):lower():find("name") and #s >= 2 and not s:find("Slot") then
+                                unitName = s
+                            end
+                        end
+                    end
+                    if item:IsA("StringValue") then
+                        local val = tostring(item.Value)
+                        if isStrictGUID(val) or (item.Name:lower():find("uuid") and #val >= 8) then
+                            slotUUID = val
+                        elseif (item.Name:lower():find("unit") or item.Name:lower():find("id")) and #val >= 2 then
+                            unitName = val
+                        end
+                    elseif item:IsA("TextLabel") and isGuiActuallyVisible(item) then
+                        local num = tonumber((item.Text:gsub(",", ""):match("%d+")))
+                        if num and num >= 50 and num <= 100000 then
+                            costVal = num
+                        end
+                    end
+                end
+
+                local clickBtn = slotObj:IsA("GuiButton") and slotObj or slotObj:FindFirstChildWhichIsA("GuiButton", true)
+                local hasUnit = (slotUUID ~= nil) or (costVal ~= nil) or (clickBtn ~= nil and slotObj:FindFirstChildWhichIsA("ViewportFrame", true) ~= nil)
+
+                if hasUnit then
+                    local finalUUID = slotUUID or ("SLOT_" .. tostring(idx))
+                    if not seen[finalUUID] then
+                        seen[finalUUID] = true
+                        table.insert(units, {
+                            uuid = finalUUID,
+                            unitName = unitName or ("Slot " .. tostring(idx)),
+                            slotIndex = idx,
+                            isHill = detectUnitPlacementType(slotObj) or (slotHillOverrides[idx] == true),
+                            cost = costVal or 0,
+                            hotbarButton = clickBtn,
+                            useHotbarKey = (slotUUID == nil)
+                        })
+                    end
+                end
+            end
+        end
+    end
+
+    if #units == 0 then
+        for _, uuid in ipairs(learnedUnitUUIDs) do
+            if not seen[uuid] and #units < 6 then
+                seen[uuid] = true
+                local idx = #units + 1
+                table.insert(units, {
+                    uuid = uuid,
+                    unitName = "Slot " .. tostring(idx),
+                    slotIndex = idx,
+                    isHill = (slotHillOverrides[idx] == true),
+                    cost = 0
+                })
+            end
+        end
+    end
+
+    if #units == 0 then
+        for slotNum = 1, 6 do
+            table.insert(units, {
+                uuid = "SLOT_" .. tostring(slotNum),
+                unitName = "Slot " .. tostring(slotNum),
+                slotIndex = slotNum,
+                isHill = (slotHillOverrides[slotNum] == true),
+                cost = 0,
+                useHotbarKey = true
+            })
+        end
+    end
+
+    return units
+end
+
+local function findSlotInfoForUUID(uuid)
+    local equipped = getEquippedUnitsInfo()
+    for _, info in ipairs(equipped) do
+        if info.uuid == uuid then
+            return info
+        end
+    end
+    return nil
+end
+
+local function equipMacroUnitsInLobby()
+    if not Config.EquipMacroUnits or not isInLobby() or #RecordedActions == 0 then return end
+    local c2s = getEndpoints()
+    if not c2s then return end
+
+    local equipRemote = c2s:FindFirstChild("equip_unit") or c2s:FindFirstChild("request_equip_unit")
+    local unequipRemote = c2s:FindFirstChild("unequip_all") or c2s:FindFirstChild("request_unequip_all")
+    if not equipRemote then return end
+
+    local uniqueUUIDs = {}
+    local seen = {}
+    for _, step in ipairs(RecordedActions) do
+        if step.UnitUUID and isStrictGUID(step.UnitUUID) and not seen[step.UnitUUID] then
+            seen[step.UnitUUID] = true
+            table.insert(uniqueUUIDs, step.UnitUUID)
+            if #uniqueUUIDs >= 6 then break end
+        end
+    end
+
+    if #uniqueUUIDs == 0 then return end
+
+    if unequipRemote then
+        pcall(function()
+            if unequipRemote:IsA("RemoteFunction") then unequipRemote:InvokeServer()
+            else unequipRemote:FireServer() end
+        end)
+        task.wait(0.3)
+    end
+
+    for _, uuid in ipairs(uniqueUUIDs) do
+        pcall(function()
+            if equipRemote:IsA("RemoteFunction") then equipRemote:InvokeServer(uuid)
+            else equipRemote:FireServer(uuid) end
+        end)
+        task.wait(0.25)
+    end
+end
+
+local function detectCurrentStageName()
+    local textPool = {}
+    for _, obj in ipairs(PlayerGui:GetDescendants()) do
+        if obj:IsA("TextLabel") and isGuiActuallyVisible(obj) and obj.Text ~= "" and #obj.Text <= 60 then
+            table.insert(textPool, obj.Text:lower())
+        end
+    end
+    local mapFolder = workspace:FindFirstChild("_MAP") or workspace:FindFirstChild("Map")
+    if mapFolder then
+        for _, child in ipairs(mapFolder:GetChildren()) do
+            table.insert(textPool, child.Name:lower())
+        end
+    end
+
+    local joined = table.concat(textPool, " | ")
+    local isInfinite = joined:find("infinite") ~= nil
+
+    for _, mapName in ipairs(STORY_MAPS_LIST) do
+        if joined:find(mapName:lower(), 1, true) then
+            return mapName, isInfinite
+        end
+    end
+    for _, otherName in ipairs(OTHER_MAPS_LIST) do
+        if joined:find(otherName:lower(), 1, true) then
+            return otherName, false
+        end
+    end
+    if joined:find("summer") then
+        return "Summer Event", false
+    end
+    return nil, isInfinite
+end
+
+local function applyMacroMapsForCurrentStage()
+    if not Config.UseMacroMaps or not isInActiveMatch() then return end
+    local stageName, isInfinite = detectCurrentStageName()
+    if not stageName then return end
+
+    local stageKey = (isInfinite and "INF_" or "STD_") .. stageName
+    if lastAutoMappedStage == stageKey then return end
+    lastAutoMappedStage = stageKey
+
+    local chosenMacro = nil
+    if isInfinite and MapAssignments.Infinite[stageName] and MapAssignments.Infinite[stageName] ~= "None" then
+        chosenMacro = MapAssignments.Infinite[stageName]
+    elseif MapAssignments.Story[stageName] and MapAssignments.Story[stageName] ~= "None" then
+        chosenMacro = MapAssignments.Story[stageName]
+    elseif MapAssignments.Other[stageName] and MapAssignments.Other[stageName] ~= "None" then
+        chosenMacro = MapAssignments.Other[stageName]
+    end
+
+    if chosenMacro and chosenMacro ~= "--" then
+        if loadMacroFromFile(chosenMacro) then
+            Config.PlayMacroEnabled = true
+            PlaybackStepIndex = 1
+            PlaybackStartTime = os.clock()
+            updateInGameStatus(string.format("Macro Maps: Loaded '%s' for %s", chosenMacro, stageName))
+        end
+    end
+end
+
+-- ============================================================================
+-- 8. LIVE MACRO RECORDER HOOK (CAPTURES PLACE, UPGRADE, SELL + YEN & WAVE)
+-- ============================================================================
+local function initMacroRecorderHook()
+    if env.AA_UnifiedHub_HookInstalled then return end
+    if not hookmetamethod or not getnamecallmethod then return end
+    env.AA_UnifiedHub_HookInstalled = true
+
+    local oldNamecall
+    oldNamecall = hookmetamethod(game, "__namecall", newcclosure(function(self, ...)
+        local method = getnamecallmethod()
+        local args = { ... }
+
+        if isInstanceAlive() and not checkcaller() and (method == "InvokeServer" or method == "FireServer") then
+            local remoteName = tostring(self.Name):lower()
+
+            if remoteName == "spawn_unit" or remoteName == "request_spawn_unit" then
+                local unitUUID = tostring(args[1])
+                local cf = typeof(args[2]) == "CFrame" and args[2] or CFrame.new()
+                if unitUUID ~= "" and unitUUID ~= "nil" then
+                    local alreadyKnown = false
+                    for _, u in ipairs(learnedUnitUUIDs) do
+                        if u == unitUUID then alreadyKnown = true break end
+                    end
+                    if not alreadyKnown then
+                        table.insert(learnedUnitUUIDs, unitUUID)
+                    end
+                end
+
+                if Config.RecordMacroEnabled then
+                    local elapsed = math.floor((os.clock() - recordStartTime) * 100) / 100
+                    local slotInfo = findSlotInfoForUUID(unitUUID)
+                    local yenBefore = getCurrentYen()
+                    local waveNow = getCurrentWave()
+
+                    local stepEntry = {
+                        Action = "Place",
+                        Time = elapsed,
+                        Wave = waveNow,
+                        Yen = (slotInfo and slotInfo.cost) or 0,
+                        UnitUUID = unitUUID,
+                        UnitName = (slotInfo and slotInfo.unitName) or ("Slot " .. tostring((slotInfo and slotInfo.slotIndex) or 1)),
+                        SlotIndex = (slotInfo and slotInfo.slotIndex) or 1,
+                        CFrame = serializeCFrame(cf)
+                    }
+                    table.insert(RecordedActions, stepEntry)
+                    task.spawn(updateMacroStepsPreview)
+
+                    task.delay(0.35, function()
+                        if not isInstanceAlive() then return end
+                        local yenAfter = getCurrentYen()
+                        local spentYen = math.max(0, yenBefore - yenAfter)
+                        if spentYen > 0 then
+                            stepEntry.Yen = spentYen
+                            updateMacroStepsPreview()
+                        end
+                    end)
+                end
+
+            elseif Config.RecordMacroEnabled and (remoteName == "upgrade_unit_ingame" or remoteName == "upgrade_unit") then
+                local targetModel = args[1]
+                if typeof(targetModel) == "Instance" and targetModel:IsA("Model") then
+                    local elapsed = math.floor((os.clock() - recordStartTime) * 100) / 100
+                    local pivot = targetModel:GetPivot()
+                    local yenBefore = getCurrentYen()
+                    local waveNow = getCurrentWave()
+                    local unitLabel = targetModel.Name
+
+                    local stepEntry = {
+                        Action = "Upgrade",
+                        Time = elapsed,
+                        Wave = waveNow,
+                        Yen = 0,
+                        UnitName = unitLabel,
+                        Tier = 1,
+                        Position = { pivot.X, pivot.Y, pivot.Z }
+                    }
+                    table.insert(RecordedActions, stepEntry)
+                    task.spawn(updateMacroStepsPreview)
+
+                    task.delay(0.35, function()
+                        if not isInstanceAlive() then return end
+                        local yenAfter = getCurrentYen()
+                        local spentYen = math.max(0, yenBefore - yenAfter)
+                        local tierVal = 1
+                        local statsFolder = targetModel:FindFirstChild("_stats")
+                        if statsFolder and statsFolder:FindFirstChild("upgrade") then
+                            tierVal = tonumber(statsFolder.upgrade.Value) or 1
+                        end
+                        stepEntry.Yen = spentYen
+                        stepEntry.Tier = tierVal
+                        updateMacroStepsPreview()
+                    end)
+                end
+
+            elseif Config.RecordMacroEnabled and (remoteName == "sell_unit_ingame" or remoteName == "sell_unit") then
+                local targetModel = args[1]
+                if typeof(targetModel) == "Instance" and targetModel:IsA("Model") then
+                    local elapsed = math.floor((os.clock() - recordStartTime) * 100) / 100
+                    local pivot = targetModel:GetPivot()
+                    table.insert(RecordedActions, {
+                        Action = "Sell",
+                        Time = elapsed,
+                        Wave = getCurrentWave(),
+                        Yen = 0,
+                        UnitName = targetModel.Name,
+                        Position = { pivot.X, pivot.Y, pivot.Z }
+                    })
+                    task.spawn(updateMacroStepsPreview)
+                end
+            end
+        end
+
+        return oldNamecall(self, ...)
+    end))
+end
+
+-- ============================================================================
+-- 9. PLACEMENT EXECUTION, SMART PATH & REPLAY
+-- ============================================================================
 local function resetSmartPlacementTracking()
     allUnitsPlacedLocked = false
     smartPlacedCounts = {}
@@ -1147,6 +1897,7 @@ local function resetSmartPlacementTracking()
     activePathPercent = Config.PathPercent
     crowdedStepAttempts = 0
     matchEndReported = false
+    lastAutoMappedStage = ""
 end
 
 local function stepDownPathPercentOnCrowded()
@@ -1185,217 +1936,6 @@ local function isCoordRejected(pos)
         end
     end
     return false
-end
-
-local function formatMinutesAndSeconds(totalSeconds)
-    local secs = math.max(0, math.floor(totalSeconds))
-    local mins = math.floor(secs / 60)
-    local rem = secs % 60
-    return string.format("%02d:%02d (%.2f min)", mins, rem, totalSeconds / 60)
-end
-
-local function updateRecordIndicator()
-    if not isInstanceAlive() or not RecordIndicatorLabel then return end
-    pcall(function()
-        if isRecording then
-            local elapsed = os.clock() - recordStartTime
-            RecordIndicatorLabel:Set(string.format("🟢 RECORDING: ON  |  Time: %s  |  Actions: %d", formatMinutesAndSeconds(elapsed), #RecordedActions))
-        else
-            RecordIndicatorLabel:Set(string.format("🔴 RECORDING: OFF  |  Last Length: %s  |  Saved Steps: %d", formatMinutesAndSeconds(lastRecordedDurationSec), #RecordedActions))
-        end
-    end)
-end
-
-local function updateInGameStatus(text)
-    if not isInstanceAlive() then return end
-    if InGameStatusLabel then
-        pcall(function()
-            InGameStatusLabel:Set("Match Status: " .. text)
-        end)
-    end
-end
-
-local function ensureMacroFolder()
-    if makefolder and isfolder then
-        if not isfolder("AA_Unified_Hub") then makefolder("AA_Unified_Hub") end
-        if not isfolder(MACRO_FOLDER) then makefolder(MACRO_FOLDER) end
-    end
-end
-
-local function serializeCFrame(cf)
-    return { cf:GetComponents() }
-end
-
-local function deserializeCFrame(comp)
-    if type(comp) == "table" and #comp == 12 then
-        return CFrame.new(unpack(comp))
-    end
-    return CFrame.new(0, 5, 0)
-end
-
-local function getSavedMacroFiles()
-    ensureMacroFolder()
-    local names = {}
-    if listfiles then
-        for _, path in ipairs(listfiles(MACRO_FOLDER)) do
-            local fileName = path:match("([^/\\]+)%.json$")
-            if fileName then table.insert(names, fileName) end
-        end
-    end
-    if #names == 0 then table.insert(names, "default_macro") end
-    return names
-end
-
-local function saveMacroToJSON(macroName)
-    if not writefile then
-        updateInGameStatus("Executor lacks writefile support")
-        return false
-    end
-    ensureMacroFolder()
-    local cleanName = macroName:gsub("[^%w_%-]", "")
-    if cleanName == "" then cleanName = "default_macro" end
-
-    writefile(MACRO_FOLDER .. "/" .. cleanName .. ".json", HttpService:JSONEncode(RecordedActions))
-    updateInGameStatus("Saved '" .. cleanName .. "' (" .. #RecordedActions .. " steps)")
-    return true
-end
-
-local function loadMacroFromJSON(macroName)
-    if not readfile or not isfile then
-        updateInGameStatus("Executor lacks readfile support")
-        return false
-    end
-    local cleanName = macroName:gsub("[^%w_%-]", "")
-    local filePath = MACRO_FOLDER .. "/" .. cleanName .. ".json"
-    if not isfile(filePath) then
-        RecordedActions = {}
-        lastRecordedDurationSec = 0
-        updateRecordIndicator()
-        updateInGameStatus("Auto-Running (" .. Config.PlacementMode .. ")")
-        return false
-    end
-
-    local ok, decoded = pcall(function()
-        return HttpService:JSONDecode(readfile(filePath))
-    end)
-
-    if ok and type(decoded) == "table" then
-        RecordedActions = decoded
-        PlaybackStepIndex = 1
-        local lastStep = RecordedActions[#RecordedActions]
-        lastRecordedDurationSec = (lastStep and tonumber(lastStep.Time)) or 0
-        updateRecordIndicator()
-        updateInGameStatus("Loaded '" .. cleanName .. "' (" .. #RecordedActions .. " steps)")
-        return true
-    else
-        RecordedActions = {}
-        updateInGameStatus("Corrupt JSON in " .. cleanName)
-        return false
-    end
-end
-
-local function initMacroRecorderHook()
-    if env.AA_UnifiedHub_HookInstalled then return end
-    if not hookmetamethod or not getnamecallmethod then return end
-    env.AA_UnifiedHub_HookInstalled = true
-
-    local oldNamecall
-    oldNamecall = hookmetamethod(game, "__namecall", newcclosure(function(self, ...)
-        local method = getnamecallmethod()
-        local args = { ... }
-
-        if isInstanceAlive() and not checkcaller() and (method == "InvokeServer" or method == "FireServer") then
-            local remoteName = tostring(self.Name):lower()
-
-            if remoteName == "spawn_unit" or remoteName == "request_spawn_unit" then
-                local unitUUID = tostring(args[1])
-                local cf = typeof(args[2]) == "CFrame" and args[2] or CFrame.new()
-                if unitUUID ~= "" and unitUUID ~= "nil" then
-                    local alreadyKnown = false
-                    for _, u in ipairs(learnedUnitUUIDs) do
-                        if u == unitUUID then alreadyKnown = true break end
-                    end
-                    if not alreadyKnown then
-                        table.insert(learnedUnitUUIDs, unitUUID)
-                    end
-                end
-
-                if isRecording then
-                    local elapsed = math.floor((os.clock() - recordStartTime) * 100) / 100
-                    table.insert(RecordedActions, {
-                        Action = "Place",
-                        Time = elapsed,
-                        UnitUUID = unitUUID,
-                        CFrame = serializeCFrame(cf)
-                    })
-                    task.spawn(updateRecordIndicator)
-                end
-
-            elseif isRecording and (remoteName == "upgrade_unit_ingame" or remoteName == "upgrade_unit") then
-                local targetModel = args[1]
-                if typeof(targetModel) == "Instance" and targetModel:IsA("Model") then
-                    local elapsed = math.floor((os.clock() - recordStartTime) * 100) / 100
-                    local pivot = targetModel:GetPivot()
-                    table.insert(RecordedActions, {
-                        Action = "Upgrade",
-                        Time = elapsed,
-                        Position = { pivot.X, pivot.Y, pivot.Z }
-                    })
-                    task.spawn(updateRecordIndicator)
-                end
-
-            elseif isRecording and (remoteName == "sell_unit_ingame" or remoteName == "sell_unit") then
-                local targetModel = args[1]
-                if typeof(targetModel) == "Instance" and targetModel:IsA("Model") then
-                    local elapsed = math.floor((os.clock() - recordStartTime) * 100) / 100
-                    local pivot = targetModel:GetPivot()
-                    table.insert(RecordedActions, {
-                        Action = "Sell",
-                        Time = elapsed,
-                        Position = { pivot.X, pivot.Y, pivot.Z }
-                    })
-                    task.spawn(updateRecordIndicator)
-                end
-            end
-        end
-
-        return oldNamecall(self, ...)
-    end))
-end
-
-local function isOwnedByLocalPlayer(unitModel)
-    if not unitModel then return false end
-    local ownerObj = unitModel:FindFirstChild("Owner")
-        or (unitModel:FindFirstChild("_stats") and unitModel._stats:FindFirstChild("owner"))
-        or unitModel:FindFirstChild("_stats")
-
-    if ownerObj then
-        if ownerObj:IsA("ObjectValue") then
-            return ownerObj.Value == LocalPlayer
-        elseif ownerObj:IsA("IntValue") or ownerObj:IsA("NumberValue") then
-            return ownerObj.Value == LocalPlayer.UserId
-        elseif ownerObj:IsA("StringValue") then
-            return ownerObj.Value == LocalPlayer.Name or ownerObj.Value == tostring(LocalPlayer.UserId)
-        end
-    end
-
-    local attrOwner = unitModel:GetAttribute("Owner") or unitModel:GetAttribute("owner")
-    if attrOwner ~= nil then
-        return tostring(attrOwner) == LocalPlayer.Name or tostring(attrOwner) == tostring(LocalPlayer.UserId)
-    end
-    return false
-end
-
-local function countMyPlacedUnits()
-    local unitsFolder = workspace:FindFirstChild("_UNITS") or workspace:FindFirstChild("Units")
-    if not unitsFolder then return 0 end
-    local count = 0
-    for _, model in ipairs(unitsFolder:GetChildren()) do
-        if isOwnedByLocalPlayer(model) then
-            count += 1
-        end
-    end
-    return count
 end
 
 local function didGameShowMaxCapAlert()
@@ -1822,132 +2362,6 @@ local function findBestPocketPositionAtPoint(pointOnPath, forwardDir, isHillUnit
     return nil, false, "blocked"
 end
 
-local function detectUnitPlacementType(slotContainer)
-    if not slotContainer then return false end
-    for _, desc in ipairs(slotContainer:GetDescendants()) do
-        local n = desc.Name:lower()
-        if n:find("hill") or n:find("air") or n:find("cliff") or n:find("ranged") or n:find("hybrid") then
-            return true
-        end
-        if desc:IsA("TextLabel") then
-            local t = desc.Text:lower()
-            if t == "hill" or t == "air" or t == "hybrid" or t:find("cliff") then
-                return true
-            end
-        end
-    end
-    return false
-end
-
-local function isStrictGUID(str)
-    if type(str) ~= "string" then return false end
-    local clean = str:gsub("[{}]", "")
-    return clean:match("^%x%x%x%x%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%x%x%x%x%x%x%x%x$") ~= nil
-end
-
-local function getEquippedUnitsInfo()
-    local units, seen = {}, {}
-
-    local spawnUnitsGui = PlayerGui:FindFirstChild("spawn_units")
-    if spawnUnitsGui then
-        local slotFrames = {}
-        local lives = spawnUnitsGui:FindFirstChild("Lives")
-        local frame = lives and lives:FindFirstChild("Frame")
-        local unitsContainer = frame and frame:FindFirstChild("Units")
-
-        if unitsContainer then
-            for _, child in ipairs(unitsContainer:GetChildren()) do
-                if child:IsA("GuiObject") and child.Visible then
-                    table.insert(slotFrames, child)
-                end
-            end
-        else
-            for _, desc in ipairs(spawnUnitsGui:GetDescendants()) do
-                if desc:IsA("GuiButton") and isGuiActuallyVisible(desc) then
-                    table.insert(slotFrames, desc)
-                end
-            end
-        end
-
-        table.sort(slotFrames, function(a, b)
-            if a.LayoutOrder ~= b.LayoutOrder and (a.LayoutOrder > 0 or b.LayoutOrder > 0) then
-                return a.LayoutOrder < b.LayoutOrder
-            end
-            return a.AbsolutePosition.X < b.AbsolutePosition.X
-        end)
-
-        for idx, slotObj in ipairs(slotFrames) do
-            if idx <= 6 then
-                local slotUUID = nil
-                local costVal = nil
-
-                for _, item in ipairs({ slotObj, unpack(slotObj:GetDescendants()) }) do
-                    if item.GetAttributes then
-                        for k, v in pairs(item:GetAttributes()) do
-                            local s = tostring(v)
-                            if isStrictGUID(s) or (tostring(k):lower():find("uuid") and #s >= 8) then
-                                slotUUID = s
-                            end
-                        end
-                    end
-                    if item:IsA("StringValue") then
-                        local val = tostring(item.Value)
-                        if isStrictGUID(val) or (item.Name:lower():find("uuid") and #val >= 8) then
-                            slotUUID = val
-                        end
-                    elseif item:IsA("TextLabel") and isGuiActuallyVisible(item) then
-                        local num = tonumber((item.Text:gsub(",", ""):match("%d+")))
-                        if num and num >= 50 and num <= 100000 then
-                            costVal = num
-                        end
-                    end
-                end
-
-                local clickBtn = slotObj:IsA("GuiButton") and slotObj or slotObj:FindFirstChildWhichIsA("GuiButton", true)
-                local hasUnit = (slotUUID ~= nil) or (costVal ~= nil) or (clickBtn ~= nil and slotObj:FindFirstChildWhichIsA("ViewportFrame", true) ~= nil)
-
-                if hasUnit then
-                    local finalUUID = slotUUID or ("SLOT_" .. tostring(idx))
-                    if not seen[finalUUID] then
-                        seen[finalUUID] = true
-                        table.insert(units, {
-                            uuid = finalUUID,
-                            slotIndex = idx,
-                            isHill = detectUnitPlacementType(slotObj) or (slotHillOverrides[idx] == true),
-                            cost = costVal,
-                            hotbarButton = clickBtn,
-                            useHotbarKey = (slotUUID == nil)
-                        })
-                    end
-                end
-            end
-        end
-    end
-
-    if #units == 0 then
-        for _, uuid in ipairs(learnedUnitUUIDs) do
-            if not seen[uuid] and #units < 6 then
-                seen[uuid] = true
-                local idx = #units + 1
-                table.insert(units, { uuid = uuid, slotIndex = idx, isHill = (slotHillOverrides[idx] == true) })
-            end
-        end
-    end
-
-    if #units == 0 then
-        for slotNum = 1, 6 do
-            table.insert(units, {
-                uuid = "SLOT_" .. tostring(slotNum),
-                slotIndex = slotNum,
-                isHill = (slotHillOverrides[slotNum] == true),
-                useHotbarKey = true
-            })
-        end
-    end
-
-    return units
-end
-
 local function placeViaHotbarAndClick(unitInfo, worldPos)
     local slotIndex = unitInfo.slotIndex or 1
     local keyCodes = {
@@ -2009,14 +2423,30 @@ local function invokeSpawnUnitVerified(spawnRemote, unitInfo, spawnCFrame)
 
     local beforeCount = countMyPlacedUnits()
     local uuid = type(unitInfo) == "table" and unitInfo.uuid or tostring(unitInfo)
-    local useHotbar = type(unitInfo) == "table" and unitInfo.useHotbarKey
+    local slotIndex = type(unitInfo) == "table" and unitInfo.slotIndex or 1
 
-    if not useHotbar and spawnRemote and uuid ~= "" and not uuid:match("^SLOT_") then
+    local activeUUID = uuid
+    local equipped = getEquippedUnitsInfo()
+    local matchedEquipped = nil
+    for _, eq in ipairs(equipped) do
+        if eq.uuid == uuid then
+            matchedEquipped = eq
+            break
+        end
+    end
+    if not matchedEquipped and equipped[slotIndex] then
+        matchedEquipped = equipped[slotIndex]
+        activeUUID = matchedEquipped.uuid
+    end
+
+    local useHotbar = (matchedEquipped and matchedEquipped.useHotbarKey) or activeUUID:match("^SLOT_")
+
+    if not useHotbar and spawnRemote and activeUUID ~= "" and not activeUUID:match("^SLOT_") then
         local ok, res = pcall(function()
             if spawnRemote:IsA("RemoteFunction") then
-                return spawnRemote:InvokeServer(uuid, spawnCFrame)
+                return spawnRemote:InvokeServer(activeUUID, spawnCFrame)
             elseif spawnRemote:IsA("RemoteEvent") then
-                spawnRemote:FireServer(uuid, spawnCFrame)
+                spawnRemote:FireServer(activeUUID, spawnCFrame)
                 return nil
             end
         end)
@@ -2034,9 +2464,9 @@ local function invokeSpawnUnitVerified(spawnRemote, unitInfo, spawnCFrame)
 
         pcall(function()
             if spawnRemote:IsA("RemoteFunction") then
-                spawnRemote:InvokeServer(uuid, spawnCFrame, false)
+                spawnRemote:InvokeServer(activeUUID, spawnCFrame, false)
             elseif spawnRemote:IsA("RemoteEvent") then
-                spawnRemote:FireServer(uuid, spawnCFrame, false)
+                spawnRemote:FireServer(activeUUID, spawnCFrame, false)
             end
         end)
         task.wait(0.18)
@@ -2045,7 +2475,8 @@ local function invokeSpawnUnitVerified(spawnRemote, unitInfo, spawnCFrame)
         end
     end
 
-    placeViaHotbarAndClick(unitInfo, spawnCFrame.Position)
+    local clickTargetInfo = matchedEquipped or { slotIndex = slotIndex }
+    placeViaHotbarAndClick(clickTargetInfo, spawnCFrame.Position)
     task.wait(0.18)
     if countMyPlacedUnits() > beforeCount then
         return true, "none"
@@ -2058,7 +2489,7 @@ local function findNearestOwnedUnit(posTable, maxDist)
     local unitsFolder = workspace:FindFirstChild("_UNITS") or workspace:FindFirstChild("Units")
     if not unitsFolder or type(posTable) ~= "table" then return nil end
     local targetVec = Vector3.new(posTable[1], posTable[2], posTable[3])
-    local closestModel, bestDist = nil, maxDist or 5.5
+    local closestModel, bestDist = nil, maxDist or 6.5
     for _, unitModel in ipairs(unitsFolder:GetChildren()) do
         if isOwnedByLocalPlayer(unitModel) then
             local dist = (unitModel:GetPivot().Position - targetVec).Magnitude
@@ -2071,83 +2502,99 @@ local function findNearestOwnedUnit(posTable, maxDist)
     return closestModel
 end
 
-local function getCurrentWave()
-    local waveGui = PlayerGui:FindFirstChild("Waves", true) or PlayerGui:FindFirstChild("Wave", true)
-    if waveGui and waveGui:IsA("TextLabel") then
-        return tonumber(waveGui.Text:match("%d+")) or 0
+local function runMacroPlaybackEngine()
+    if not isInstanceAlive() or not Config.PlayMacroEnabled then return end
+    if #RecordedActions == 0 then
+        updateMacroRunUI("• idle (no steps)")
+        return
     end
-    return 0
-end
 
-local function scrapeMatchSummary()
-    local outcome, rewardsList = "Match Completed", {}
-    for _, obj in ipairs(PlayerGui:GetDescendants()) do
-        if obj:IsA("TextLabel") and isGuiActuallyVisible(obj) and obj.Text ~= "" then
-            local lower = obj.Text:lower()
-            if lower == "victory" or lower == "defeat" or lower:find("stage cleared") then
-                outcome = obj.Text
-            elseif obj.Text:match("^%+%d+") or lower:find("gems") or lower:find("gold") or lower:find("exp") or lower:find("pearl") then
-                if #obj.Text <= 40 then table.insert(rewardsList, obj.Text) end
-            end
-        end
+    if PlaybackStartTime == 0 then
+        PlaybackStartTime = os.clock()
     end
-    return outcome, (#rewardsList > 0) and table.concat(rewardsList, ", ") or "Standard Stage Rewards"
-end
 
-local function runRecordedPlayback()
-    if not isInstanceAlive() or #RecordedActions == 0 then return end
-    if PlaybackStartTime == 0 then PlaybackStartTime = os.clock() end
     local c2s = getEndpoints()
     if not c2s then return end
 
     local step = RecordedActions[PlaybackStepIndex]
     if not step then
-        allUnitsPlacedLocked = true
-        updateInGameStatus("Playback Complete (" .. #RecordedActions .. "/" .. #RecordedActions .. ") — Locked")
-        return
-    end
-    if (os.clock() - PlaybackStartTime) < (step.Time or 0) then
-        local waitLeft = math.max(0, (step.Time or 0) - (os.clock() - PlaybackStartTime))
-        updateInGameStatus(string.format("Playing Step %d/%d (next in %.1fs)", PlaybackStepIndex, #RecordedActions, waitLeft))
+        updateMacroRunUI("• complete")
+        updateInGameStatus(string.format("Macro Complete (%d / %d)", #RecordedActions, #RecordedActions))
         return
     end
 
-    if step.Action == "Place" then
-        if not Config.AutoPlace then
-            updateInGameStatus("Auto-Place OFF — Holding at Step " .. PlaybackStepIndex)
+    local mode = Config.PlayMacroBy or "Money"
+    local requiredYen = tonumber(step.Yen) or 0
+    local currentYen = getCurrentYen()
+
+    if mode == "Money" then
+        if requiredYen > 0 and currentYen < requiredYen then
+            updateMacroRunUI(string.format("• waiting Yen (%d/%d)", currentYen, requiredYen))
+            updateInGameStatus(string.format("Macro Step %d/%d — Waiting Yen (%d / %d)", PlaybackStepIndex, #RecordedActions, currentYen, requiredYen))
             return
         end
+    elseif mode == "Time" then
+        local elapsed = os.clock() - PlaybackStartTime
+        local targetTime = tonumber(step.Time) or 0
+        if elapsed < targetTime then
+            updateMacroRunUI(string.format("• waiting %.1fs", targetTime - elapsed))
+            updateInGameStatus(string.format("Macro Step %d/%d — Next in %.1fs", PlaybackStepIndex, #RecordedActions, targetTime - elapsed))
+            return
+        end
+    elseif mode == "Wave" then
+        local targetWave = tonumber(step.Wave) or 0
+        if getCurrentWave() < targetWave then
+            updateMacroRunUI(string.format("• waiting Wave %d", targetWave))
+            updateInGameStatus(string.format("Macro Step %d/%d — Waiting Wave %d", PlaybackStepIndex, #RecordedActions, targetWave))
+            return
+        end
+        if requiredYen > 0 and currentYen < requiredYen then
+            updateMacroRunUI(string.format("• waiting Yen (%d/%d)", currentYen, requiredYen))
+            return
+        end
+    end
+
+    updateMacroRunUI("• playing")
+
+    if step.Action == "Place" then
         local spawnRemote = c2s:FindFirstChild("spawn_unit") or c2s:FindFirstChild("request_spawn_unit")
         local cf = deserializeCFrame(step.CFrame)
-        local placed = invokeSpawnUnitVerified(spawnRemote, { uuid = step.UnitUUID, slotIndex = 1 }, cf)
-        if placed then
-            updateInGameStatus("Played Step " .. PlaybackStepIndex .. "/" .. #RecordedActions .. " (Placed)")
+        local placedOk, failKind = invokeSpawnUnitVerified(spawnRemote, {
+            uuid = step.UnitUUID,
+            slotIndex = step.SlotIndex or 1
+        }, cf)
+
+        if placedOk then
             PlaybackStepIndex += 1
+            updateMacroStepsPreview()
+            updateInGameStatus(string.format("Macro Placed Step %d/%d (%s)", PlaybackStepIndex - 1, #RecordedActions, tostring(step.UnitName or "Unit")))
+            task.wait(0.2)
+        elseif failKind == "insufficient_yen" then
+            updateMacroRunUI("• waiting for Yen")
         end
+
     elseif step.Action == "Upgrade" then
-        if not Config.AutoUpgrade then
-            updateInGameStatus("Auto-Upgrade OFF — Holding at Step " .. PlaybackStepIndex)
-            return
-        end
-        if getCurrentWave() > Config.MaxUpgradeWave then
-            PlaybackStepIndex += 1
-            return
-        end
         local upgradeRemote = c2s:FindFirstChild("upgrade_unit_ingame") or c2s:FindFirstChild("upgrade_unit")
-        local unitModel = findNearestOwnedUnit(step.Position, 6)
+        local unitModel = findNearestOwnedUnit(step.Position, 7.0)
         if upgradeRemote and unitModel then
             local ok = pcall(function()
                 if upgradeRemote:IsA("RemoteFunction") then upgradeRemote:InvokeServer(unitModel)
                 else upgradeRemote:FireServer(unitModel) end
             end)
             if ok then
-                updateInGameStatus("Played Step " .. PlaybackStepIndex .. "/" .. #RecordedActions .. " (Upgraded)")
                 PlaybackStepIndex += 1
+                updateMacroStepsPreview()
+                updateInGameStatus(string.format("Macro Upgraded Step %d/%d", PlaybackStepIndex - 1, #RecordedActions))
+                task.wait(0.25)
             end
+        else
+            PlaybackStepIndex += 1
+            updateMacroStepsPreview()
         end
+
     elseif step.Action == "Sell" then
         local sellRemote = c2s:FindFirstChild("sell_unit_ingame") or c2s:FindFirstChild("sell_unit")
-        local unitModel = findNearestOwnedUnit(step.Position, 6)
+        local unitModel = findNearestOwnedUnit(step.Position, 7.0)
         if sellRemote and unitModel then
             pcall(function()
                 if sellRemote:IsA("RemoteFunction") then sellRemote:InvokeServer(unitModel)
@@ -2155,8 +2602,10 @@ local function runRecordedPlayback()
             end)
         end
         PlaybackStepIndex += 1
+        updateMacroStepsPreview()
     else
         PlaybackStepIndex += 1
+        updateMacroStepsPreview()
     end
 end
 
@@ -2362,6 +2811,21 @@ local function runSmartPathPlacement()
     runAutoUpgrades(c2s)
 end
 
+local function scrapeMatchSummary()
+    local outcome, rewardsList = "Match Completed", {}
+    for _, obj in ipairs(PlayerGui:GetDescendants()) do
+        if obj:IsA("TextLabel") and isGuiActuallyVisible(obj) and obj.Text ~= "" then
+            local lower = obj.Text:lower()
+            if lower == "victory" or lower == "defeat" or lower:find("stage cleared") then
+                outcome = obj.Text
+            elseif obj.Text:match("^%+%d+") or lower:find("gems") or lower:find("gold") or lower:find("exp") or lower:find("pearl") then
+                if #obj.Text <= 40 then table.insert(rewardsList, obj.Text) end
+            end
+        end
+    end
+    return outcome, (#rewardsList > 0) and table.concat(rewardsList, ", ") or "Standard Stage Rewards"
+end
+
 local function checkReplayScreen()
     if not isInstanceAlive() then return end
     for _, obj in ipairs(PlayerGui:GetDescendants()) do
@@ -2398,6 +2862,7 @@ local function checkReplayScreen()
                     PlaybackStepIndex = 1
                     PlaybackStartTime = 0
                     MatchStartTime = os.clock()
+                    updateMacroStepsPreview()
                     clickGuiButton(obj)
                     task.wait(3)
                 else
@@ -2406,6 +2871,70 @@ local function checkReplayScreen()
                 break
             end
         end
+    end
+end
+
+local function runAutoLobbyLoop()
+    while isInstanceAlive() do
+        if not Config.Paused and not solvingCaptcha then
+            local inLobby = isInLobby()
+            local mode = Config.ActiveFarmMode
+
+            if not inLobby then
+                macroEquipDoneThisLobby = false
+                updateLobbyStatus("In Defense Stage")
+                if Config.AutoSummerCards then
+                    handleSummerWaveCards()
+                end
+            else
+                if Config.EquipMacroUnits and not macroEquipDoneThisLobby then
+                    macroEquipDoneThisLobby = true
+                    task.spawn(equipMacroUnitsInLobby)
+                end
+
+                if mode == "Summer Event" then
+                    executeSummerEventStep(false)
+                    task.wait(2.0)
+                elseif mode == "Misty Village" then
+                    if isPortalPromptVisible() then
+                        executePortalQueueMode("Misty Village", Config.QueueMode)
+                        task.wait(2.5)
+                    elseif teleportToKeywordPortal("misty", "Misty Village") then
+                        task.wait(0.85)
+                        executePortalQueueMode("Misty Village", Config.QueueMode)
+                        task.wait(2.5)
+                    end
+                elseif mode == "Infinity Mansion" then
+                    if isPortalPromptVisible() then
+                        executePortalQueueMode("Infinity Mansion", Config.QueueMode)
+                        task.wait(2.5)
+                    elseif teleportToKeywordPortal("mansion", "Infinity Mansion") then
+                        task.wait(0.85)
+                        executePortalQueueMode("Infinity Mansion", Config.QueueMode)
+                        task.wait(2.5)
+                    end
+                elseif mode == "Inventory Portal" then
+                    openAndStartInventoryPortal()
+                    task.wait(4.0)
+                elseif mode == "Standard Lobby" then
+                    local pod = findTargetPod(Config.TargetZone)
+                    if pod then
+                        updateLobbyStatus("Standard Lobby — Joining " .. Config.TargetZone)
+                        teleportToPart(pod)
+                        task.wait(0.8)
+                        if isInstanceAlive() and isInLobby() then
+                            selectStageAndStart()
+                        end
+                        task.wait(5.0)
+                    end
+                else
+                    updateLobbyStatus("Stage Only Mode — Waiting in Lobby")
+                end
+            end
+        elseif Config.Paused then
+            updateLobbyStatus("PAUSED")
+        end
+        task.wait(1.0)
     end
 end
 
@@ -2421,28 +2950,27 @@ local function runMatchLoop()
             PlaybackStepIndex = 1
             PlaybackStartTime = 0
             MatchStartTime = os.clock()
+            updateMacroStepsPreview()
         end
         wasInMatchLastTick = inMatchNow
 
         if inMatchNow then
             sampleLiveEnemyPath()
+            applyMacroMapsForCurrentStage()
         else
             destroyPathMarker()
         end
 
-        if not Config.Paused and not isRecording and inMatchNow and not solvingCaptcha then
-            if Config.PlacementMode == "Recorded JSON" then
-                runRecordedPlayback()
-            elseif Config.PlacementMode == "Smart Path %" then
-                runSmartPathPlacement()
+        if not Config.Paused and not Config.RecordMacroEnabled and inMatchNow and not solvingCaptcha then
+            if Config.PlayMacroEnabled and #RecordedActions > 0 then
+                runMacroPlaybackEngine()
             else
-                if #RecordedActions > 0 then
-                    runRecordedPlayback()
-                else
-                    runSmartPathPlacement()
-                end
+                runSmartPathPlacement()
             end
             checkReplayScreen()
+        elseif Config.RecordMacroEnabled and inMatchNow then
+            updateMacroRunUI("• recording")
+            updateInGameStatus(string.format("Recording Macro (%d steps)...", #RecordedActions))
         elseif Config.Paused then
             destroyPathMarker()
             updateInGameStatus("PAUSED")
@@ -2451,28 +2979,21 @@ local function runMatchLoop()
     end
 end
 
-task.spawn(function()
-    while isInstanceAlive() do
-        if isRecording then
-            updateRecordIndicator()
-        end
-        task.wait(0.5)
-    end
-end)
+-- ============================================================================
+-- 10. RAYFIELD UI INITIALIZATION
+-- ============================================================================
+loadMapAssignmentsFromDisk()
 
--- ============================================================================
--- 7. RAYFIELD UI INITIALIZATION (CLEAN 5-TAB DASHBOARD)
--- ============================================================================
 local Rayfield = loadstring(game:HttpGet("https://sirius.menu/rayfield"))()
 if not isInstanceAlive() then return end
 
 local Window = Rayfield:CreateWindow({
     Name = "Anime Adventures | Unified Hub",
     LoadingTitle = "Anime Adventures Hub",
-    LoadingSubtitle = "Loading Dashboard...",
+    LoadingSubtitle = "Loading Macro & Automation Suite...",
     ConfigurationSaving = {
         Enabled = true,
-        FolderName = "AA_Unified_Hub",
+        FolderName = ROOT_FOLDER,
         FileName = "MainConfig"
     },
     KeySystem = false
@@ -2492,7 +3013,7 @@ for _, container in ipairs({ CoreGui, PlayerGui }) do
 end
 
 -- ============================================================================
--- TAB 1: HOME (STATUS, STATS & QUICK ACTIONS ONLY — NO ANNOUNCEMENTS)
+-- TAB 1: HOME (STATUS, STATS & QUICK ACTIONS — NO ANNOUNCEMENTS)
 -- ============================================================================
 local HomeTab = Window:CreateTab("Home", 4483362458)
 
@@ -2524,6 +3045,9 @@ HomeTab:CreateButton({
         pcall(function()
             Rayfield:LoadConfiguration()
         end)
+        loadMapAssignmentsFromDisk()
+        refreshAllMacroDropdowns(Config.SelectedMacroName)
+        updateOtherMapsAssignedUI()
         activePathPercent = Config.PathPercent
         updateInGameStatus("Loaded saved configuration")
     end
@@ -2561,21 +3085,307 @@ HomeTab:CreateButton({
     Name = "Copy Loader Script",
     Callback = function()
         if setclipboard then
-            setclipboard(string.format('loadstring(game:HttpGet("%s"))()', GITHUB_RAW_URL))
+            setclipboard(string.format('loadstring(game:HttpGet("%s?v=" .. tostring(os.time())))()', GITHUB_RAW_URL))
             updateInGameStatus("Copied loader script to clipboard")
         end
     end
 })
 
 -- ============================================================================
--- TAB 2: AUTO PLAY
+-- TAB 2: MACRO — RECORD / PLAY (FILES, RUN, STEPS, SHARE)
+-- ============================================================================
+local MacroTab = Window:CreateTab("Macro: Record / Play", 4483362458)
+
+MacroTab:CreateSection("Files")
+
+MacroDropdownMain = MacroTab:CreateDropdown({
+    Name = "Macro",
+    Options = getMacroDropdownOptions(false),
+    CurrentOption = { Config.SelectedMacroName },
+    MultipleOptions = false,
+    Callback = function(Options)
+        local picked = Options[1]
+        Config.SelectedMacroName = picked
+        if picked and picked ~= "--" then
+            Config.MacroNameInput = picked
+            loadMacroFromFile(picked)
+        else
+            RecordedActions = {}
+            PlaybackStepIndex = 1
+            updateMacroStepsPreview()
+        end
+    end
+})
+
+MacroTab:CreateInput({
+    Name = "Name",
+    CurrentValue = Config.MacroNameInput,
+    PlaceholderText = "new macro name",
+    RemoveTextAfterFocusLost = false,
+    Callback = function(Text)
+        Config.MacroNameInput = Text
+    end
+})
+
+MacroTab:CreateButton({
+    Name = "Create",
+    Callback = function()
+        local targetName = sanitizeMacroName(Config.MacroNameInput)
+        if targetName == "" then
+            targetName = "macro_" .. tostring(#getSavedMacroFiles() + 1)
+            Config.MacroNameInput = targetName
+        end
+        local ok, savedName = saveMacroToFile(targetName, RecordedActions)
+        if ok then
+            Config.SelectedMacroName = savedName
+            refreshAllMacroDropdowns(savedName)
+            updateMacroStepsPreview()
+            updateInGameStatus("Created & saved macro '" .. savedName .. "'")
+        end
+    end
+})
+
+MacroTab:CreateButton({
+    Name = "Delete",
+    Callback = function()
+        local toDelete = (Config.SelectedMacroName ~= "--" and Config.SelectedMacroName) or Config.MacroNameInput
+        if deleteMacroFile(toDelete) then
+            updateInGameStatus("Deleted macro '" .. tostring(toDelete) .. "'")
+        end
+    end
+})
+
+MacroTab:CreateButton({
+    Name = "Refresh List",
+    Callback = function()
+        refreshAllMacroDropdowns(Config.SelectedMacroName)
+        updateMacroStepsPreview()
+        updateInGameStatus("Refreshed macro list")
+    end
+})
+
+MacroTab:CreateSection("Run")
+
+MacroTab:CreateToggle({
+    Name = "Record Macro",
+    CurrentValue = false,
+    Callback = function(Value)
+        Config.RecordMacroEnabled = Value
+        if Value then
+            Config.PlayMacroEnabled = false
+            RecordedActions = {}
+            PlaybackStepIndex = 1
+            recordStartTime = os.clock()
+            updateMacroStepsPreview()
+            updateMacroRunUI("• recording")
+            updateInGameStatus("Recording macro actions...")
+        else
+            updateMacroRunUI("• idle")
+            updateMacroStepsPreview()
+            local autoName = sanitizeMacroName(Config.MacroNameInput)
+            if autoName ~= "" and #RecordedActions > 0 then
+                saveMacroToFile(autoName, RecordedActions)
+                Config.SelectedMacroName = autoName
+                refreshAllMacroDropdowns(autoName)
+            end
+        end
+    end
+})
+
+MacroTab:CreateToggle({
+    Name = "Play Macro",
+    CurrentValue = Config.PlayMacroEnabled,
+    Flag = "PlayMacroEnabled",
+    Callback = function(Value)
+        Config.PlayMacroEnabled = Value
+        if Value then
+            Config.RecordMacroEnabled = false
+            PlaybackStepIndex = 1
+            PlaybackStartTime = os.clock()
+            updateMacroRunUI("• playing")
+        else
+            updateMacroRunUI("• idle")
+        end
+    end
+})
+
+MacroTab:CreateToggle({
+    Name = "Equip Macro Units",
+    CurrentValue = Config.EquipMacroUnits,
+    Flag = "EquipMacroUnits",
+    Callback = function(Value)
+        Config.EquipMacroUnits = Value
+        if Value and isInLobby() then
+            task.spawn(equipMacroUnitsInLobby)
+        end
+    end
+})
+
+MacroTab:CreateDropdown({
+    Name = "Play By",
+    Options = { "Money", "Time", "Wave" },
+    CurrentOption = { Config.PlayMacroBy },
+    MultipleOptions = false,
+    Flag = "PlayMacroBy",
+    Callback = function(Options)
+        Config.PlayMacroBy = Options[1]
+    end
+})
+
+MacroStateLabel = MacroTab:CreateLabel("Macro: • idle")
+MacroStepProgressLabel = MacroTab:CreateLabel("Step: 0 / 0")
+
+MacroTab:CreateSection("Steps")
+MacroStepsCountLabel = MacroTab:CreateLabel("Picked macro: --  (0 rows)")
+MacroStepsListLabel = MacroTab:CreateLabel("#  |  Action  |  Unit  |  Info  |  Yen\nno steps")
+
+MacroTab:CreateSection("Share")
+
+MacroTab:CreateInput({
+    Name = "Import",
+    CurrentValue = "",
+    PlaceholderText = "macro JSON or a link",
+    RemoveTextAfterFocusLost = false,
+    Callback = function(Text)
+        Config.ImportMacroInput = Text
+    end
+})
+
+MacroTab:CreateButton({
+    Name = "Import (saves under Name)",
+    Callback = function()
+        local ok, msg = importMacroFromTextOrUrl(Config.ImportMacroInput, Config.MacroNameInput)
+        if ok then
+            updateInGameStatus("Imported macro '" .. msg .. "' (" .. #RecordedActions .. " rows)")
+        else
+            updateInGameStatus("Import failed: " .. tostring(msg))
+        end
+    end
+})
+
+MacroTab:CreateButton({
+    Name = "Copy Picked Macro",
+    Callback = function()
+        if setclipboard and #RecordedActions > 0 then
+            setclipboard(HttpService:JSONEncode(RecordedActions))
+            updateInGameStatus("Copied macro JSON to clipboard (" .. #RecordedActions .. " rows)")
+        else
+            updateInGameStatus("No macro steps to copy")
+        end
+    end
+})
+
+-- ============================================================================
+-- TAB 3: MACRO — MACRO MAPS (STORY MAPS, INFINITE MAPS, OTHER MAPS)
+-- ============================================================================
+local MacroMapsTab = Window:CreateTab("Macro: Maps", 4483362458)
+
+MacroMapsTab:CreateSection("Story Maps")
+
+MacroMapsTab:CreateToggle({
+    Name = "Use Macro Maps",
+    CurrentValue = Config.UseMacroMaps,
+    Flag = "UseMacroMaps",
+    Callback = function(Value)
+        Config.UseMacroMaps = Value
+        if Value and isInActiveMatch() then
+            lastAutoMappedStage = ""
+            applyMacroMapsForCurrentStage()
+        end
+    end
+})
+
+local noneMacroOpts = getMacroDropdownOptions(true)
+
+for _, mapName in ipairs(STORY_MAPS_LIST) do
+    local capturedMap = mapName
+    local initialChoice = MapAssignments.Story[capturedMap] or "None"
+    StoryMapDropdowns[capturedMap] = MacroMapsTab:CreateDropdown({
+        Name = capturedMap,
+        Options = noneMacroOpts,
+        CurrentOption = { initialChoice },
+        MultipleOptions = false,
+        Callback = function(Options)
+            MapAssignments.Story[capturedMap] = Options[1]
+            saveMapAssignmentsToDisk()
+        end
+    })
+end
+
+MacroMapsTab:CreateSection("Infinite Maps")
+
+for _, mapName in ipairs(STORY_MAPS_LIST) do
+    local capturedInfMap = mapName
+    local initialInfChoice = MapAssignments.Infinite[capturedInfMap] or "None"
+    InfiniteMapDropdowns[capturedInfMap] = MacroMapsTab:CreateDropdown({
+        Name = capturedInfMap .. " (Infinite)",
+        Options = noneMacroOpts,
+        CurrentOption = { initialInfChoice },
+        MultipleOptions = false,
+        Callback = function(Options)
+            MapAssignments.Infinite[capturedInfMap] = Options[1]
+            saveMapAssignmentsToDisk()
+        end
+    })
+end
+
+MacroMapsTab:CreateSection("Other Maps")
+
+local selectedOtherMap = "--"
+local selectedOtherMacro = "None"
+
+local otherMapOptions = { "--" }
+for _, m in ipairs(OTHER_MAPS_LIST) do
+    table.insert(otherMapOptions, m)
+end
+
+MacroMapsTab:CreateDropdown({
+    Name = "Map",
+    Options = otherMapOptions,
+    CurrentOption = { "--" },
+    MultipleOptions = false,
+    Callback = function(Options)
+        selectedOtherMap = Options[1]
+    end
+})
+
+OtherMapMacroDropdown = MacroMapsTab:CreateDropdown({
+    Name = "Macro",
+    Options = noneMacroOpts,
+    CurrentOption = { "None" },
+    MultipleOptions = false,
+    Callback = function(Options)
+        selectedOtherMacro = Options[1]
+    end
+})
+
+MacroMapsTab:CreateButton({
+    Name = "Assign",
+    Callback = function()
+        if selectedOtherMap ~= "--" then
+            if selectedOtherMacro == "None" or selectedOtherMacro == "--" then
+                MapAssignments.Other[selectedOtherMap] = nil
+            else
+                MapAssignments.Other[selectedOtherMap] = selectedOtherMacro
+            end
+            saveMapAssignmentsToDisk()
+            updateOtherMapsAssignedUI()
+        end
+    end
+})
+
+OtherMapsAssignedLabel = MacroMapsTab:CreateLabel("Assigned: no maps assigned  (0 rows)")
+updateOtherMapsAssignedUI()
+
+-- ============================================================================
+-- TAB 4: AUTO PLAY & SMART PATH
 -- ============================================================================
 local AutoPlayTab = Window:CreateTab("Auto Play", 4483362458)
 
 AutoPlayTab:CreateSection("Automation Toggles")
 
 AutoPlaceToggleAuto = AutoPlayTab:CreateToggle({
-    Name = "Auto-Place Units",
+    Name = "Auto-Place Units (Smart Path)",
     CurrentValue = Config.AutoPlace,
     Callback = function(Value)
         setAutoPlaceEnabled(Value, "auto")
@@ -2609,11 +3419,39 @@ AutoPlayTab:CreateToggle({
     end
 })
 
-AutoPlayTab:CreateSection("Smart Path & Upgrade Rules")
+AutoPlayTab:CreateSection("Per-Slot Max Units (Smart Path | 0 = Skip)")
+
+AutoPlaceToggleUnits = AutoPlayTab:CreateToggle({
+    Name = "Smart Path Active",
+    CurrentValue = Config.AutoPlace,
+    Callback = function(Value)
+        setAutoPlaceEnabled(Value, "units")
+    end
+})
+
+for slotIdx = 1, 6 do
+    local capturedSlot = slotIdx
+    AutoPlayTab:CreateSlider({
+        Name = "Slot " .. tostring(capturedSlot) .. " Max Units",
+        Range = { 0, 6 },
+        Increment = 1,
+        Suffix = "Units",
+        CurrentValue = Config.SlotMaxUnits[capturedSlot],
+        Callback = function(Value)
+            local cleanInt = math.clamp(math.floor((tonumber(Value) or 0) + 0.5), 0, 6)
+            Config.SlotMaxUnits[capturedSlot] = cleanInt
+            slotCappedInGame[capturedSlot] = false
+            slotConsecutiveFailsAfterPlace[capturedSlot] = 0
+            allUnitsPlacedLocked = false
+        end
+    })
+end
+
+AutoPlayTab:CreateSection("Path Distance & Marker Settings")
 
 AutoPlayTab:CreateSlider({
     Name = "Path Placement Distance (%)",
-    Range = {0, 100},
+    Range = { 0, 100 },
     Increment = 1,
     Suffix = "%",
     CurrentValue = Config.PathPercent,
@@ -2632,7 +3470,7 @@ AutoPlayTab:CreateSlider({
 
 AutoPlayTab:CreateSlider({
     Name = "Obstacle / Bridge Step-Down (%)",
-    Range = {1, 25},
+    Range = { 1, 25 },
     Increment = 1,
     Suffix = "%",
     CurrentValue = Config.PathFallbackStep,
@@ -2643,7 +3481,7 @@ AutoPlayTab:CreateSlider({
 
 AutoPlayTab:CreateSlider({
     Name = "Max Upgrade Wave",
-    Range = {1, 100},
+    Range = { 1, 100 },
     Increment = 1,
     Suffix = "Wave",
     CurrentValue = Config.MaxUpgradeWave,
@@ -2668,7 +3506,7 @@ AutoPlayTab:CreateToggle({
 
 AutoPlayTab:CreateSlider({
     Name = "3D Marker Size (Studs)",
-    Range = {2, 40},
+    Range = { 2, 40 },
     Increment = 1,
     Suffix = "Studs",
     CurrentValue = Config.MarkerSize,
@@ -2679,107 +3517,7 @@ AutoPlayTab:CreateSlider({
 })
 
 -- ============================================================================
--- TAB 3: UNITS & MACRO
--- ============================================================================
-local UnitsTab = Window:CreateTab("Units & Macro", 4483362458)
-
-UnitsTab:CreateSection("Per-Slot Max Units (0 = Skip Slot)")
-
-AutoPlaceToggleUnits = UnitsTab:CreateToggle({
-    Name = "Smart Path Auto-Place",
-    CurrentValue = Config.AutoPlace,
-    Callback = function(Value)
-        setAutoPlaceEnabled(Value, "units")
-    end
-})
-
-for slotIdx = 1, 6 do
-    local capturedSlot = slotIdx
-    UnitsTab:CreateSlider({
-        Name = "Slot " .. tostring(capturedSlot) .. " Max Units",
-        Range = {0, 6},
-        Increment = 1,
-        Suffix = "Units",
-        CurrentValue = Config.SlotMaxUnits[capturedSlot],
-        Callback = function(Value)
-            local cleanInt = math.clamp(math.floor((tonumber(Value) or 0) + 0.5), 0, 6)
-            Config.SlotMaxUnits[capturedSlot] = cleanInt
-            slotCappedInGame[capturedSlot] = false
-            slotConsecutiveFailsAfterPlace[capturedSlot] = 0
-            allUnitsPlacedLocked = false
-        end
-    })
-end
-
-UnitsTab:CreateSection("Macro Recorder (JSON)")
-
-UnitsTab:CreateDropdown({
-    Name = "Placement Mode",
-    Options = {"Smart Path %", "Auto (JSON -> Path)", "Recorded JSON"},
-    CurrentOption = {Config.PlacementMode},
-    MultipleOptions = false,
-    Flag = "PlacementMode",
-    Callback = function(Options)
-        Config.PlacementMode = Options[1]
-    end
-})
-
-RecordIndicatorLabel = UnitsTab:CreateLabel("🔴 RECORDING: OFF  |  Last Length: 00:00 (0.00 min)  |  Saved Steps: 0")
-
-UnitsTab:CreateToggle({
-    Name = "Record Macro",
-    CurrentValue = false,
-    Callback = function(Value)
-        isRecording = Value
-        if isRecording then
-            RecordedActions = {}
-            recordStartTime = os.clock()
-            lastRecordedDurationSec = 0
-            updateRecordIndicator()
-            updateInGameStatus("Recording live actions...")
-        else
-            lastRecordedDurationSec = os.clock() - recordStartTime
-            updateRecordIndicator()
-            updateInGameStatus(string.format("Recorded %d steps", #RecordedActions))
-        end
-    end
-})
-
-UnitsTab:CreateInput({
-    Name = "Macro File Name",
-    CurrentValue = Config.SelectedMacroName,
-    PlaceholderText = "e.g. summer_hunt_macro",
-    RemoveTextAfterFocusLost = false,
-    Flag = "SelectedMacroName",
-    Callback = function(Text)
-        Config.SelectedMacroName = Text
-    end
-})
-
-local MacroFileDropdown
-MacroFileDropdown = UnitsTab:CreateDropdown({
-    Name = "Saved Macros",
-    Options = getSavedMacroFiles(),
-    CurrentOption = {Config.SelectedMacroName},
-    MultipleOptions = false,
-    Flag = "MacroDropdown",
-    Callback = function(Options)
-        Config.SelectedMacroName = Options[1]
-        loadMacroFromJSON(Config.SelectedMacroName)
-    end
-})
-
-UnitsTab:CreateButton({
-    Name = "Save Recorded Macro",
-    Callback = function()
-        if saveMacroToJSON(Config.SelectedMacroName) then
-            MacroFileDropdown:Refresh(getSavedMacroFiles(), true)
-        end
-    end
-})
-
--- ============================================================================
--- TAB 4: LOBBY & JOIN
+-- TAB 5: LOBBY & JOIN
 -- ============================================================================
 local LobbyTab = Window:CreateTab("Lobby & Join", 4483362458)
 
@@ -2795,7 +3533,7 @@ LobbyTab:CreateDropdown({
         "Inventory Portal",
         "Stage Only (No Lobby TP)"
     },
-    CurrentOption = {Config.ActiveFarmMode},
+    CurrentOption = { Config.ActiveFarmMode },
     MultipleOptions = false,
     Flag = "ActiveFarmMode",
     Callback = function(Options)
@@ -2808,8 +3546,8 @@ LobbyTab:CreateDropdown({
 
 LobbyTab:CreateDropdown({
     Name = "Event Queue Choice",
-    Options = {"Find Match", "Play Here", "Find Match -> Play Here"},
-    CurrentOption = {Config.QueueMode},
+    Options = { "Find Match", "Play Here", "Find Match -> Play Here" },
+    CurrentOption = { Config.QueueMode },
     MultipleOptions = false,
     Flag = "QueueMode",
     Callback = function(Options)
@@ -2819,8 +3557,8 @@ LobbyTab:CreateDropdown({
 
 LobbyTab:CreateDropdown({
     Name = "Summer Wave Card Priority",
-    Options = {"Highest SummerPearls %", "Safest / Buffs Only", "Avoid Tsunami"},
-    CurrentOption = {Config.SummerCardStrategy},
+    Options = { "Highest SummerPearls %", "Safest / Buffs Only", "Avoid Tsunami" },
+    CurrentOption = { Config.SummerCardStrategy },
     MultipleOptions = false,
     Flag = "SummerCardStrategy",
     Callback = function(Options)
@@ -2832,8 +3570,8 @@ LobbyTab:CreateSection("Inventory Portal & Standard Stage")
 
 LobbyTab:CreateDropdown({
     Name = "Inventory Portal Type",
-    Options = {"Explosion Mage Portal", "Sky Island Portal", "Any Event Portal"},
-    CurrentOption = {Config.InventoryPortalType},
+    Options = { "Explosion Mage Portal", "Sky Island Portal", "Any Event Portal" },
+    CurrentOption = { Config.InventoryPortalType },
     MultipleOptions = false,
     Flag = "InventoryPortalType",
     Callback = function(Options)
@@ -2843,8 +3581,8 @@ LobbyTab:CreateDropdown({
 
 LobbyTab:CreateDropdown({
     Name = "Standard Lobby Zone",
-    Options = {"Story", "Infinite", "Raid", "Challenge"},
-    CurrentOption = {Config.TargetZone},
+    Options = { "Story", "Infinite", "Raid", "Challenge" },
+    CurrentOption = { Config.TargetZone },
     MultipleOptions = false,
     Flag = "TargetZone",
     Callback = function(Options)
@@ -2865,8 +3603,8 @@ LobbyTab:CreateInput({
 
 LobbyTab:CreateDropdown({
     Name = "Act Number",
-    Options = {"1", "2", "3", "4", "5", "6"},
-    CurrentOption = {Config.ActNumber},
+    Options = { "1", "2", "3", "4", "5", "6" },
+    CurrentOption = { Config.ActNumber },
     MultipleOptions = false,
     Flag = "ActNumber",
     Callback = function(Options)
@@ -2875,7 +3613,7 @@ LobbyTab:CreateDropdown({
 })
 
 -- ============================================================================
--- TAB 5: WEBHOOK & SYSTEM
+-- TAB 6: WEBHOOK & SYSTEM
 -- ============================================================================
 local SystemTab = Window:CreateTab("Webhook & System", 4483362458)
 
@@ -2940,7 +3678,7 @@ SystemTab:CreateToggle({
 
 SystemTab:CreateSlider({
     Name = "Captcha Solve Delay",
-    Range = {0.3, 2.5},
+    Range = { 0.3, 2.5 },
     Increment = 0.1,
     Suffix = "sec",
     CurrentValue = Config.CaptchaDelay,
@@ -3000,8 +3738,8 @@ local function countActiveFeatures()
         Config.AutoSummerCards,
         Config.AutoCaptcha,
         Config.AutoExecuteOnTeleport,
-        Config.ShowPathMarker,
-        Config.WebhookEnabled
+        Config.PlayMacroEnabled,
+        Config.UseMacroMaps
     }
     local active = 0
     for _, v in ipairs(flags) do
@@ -3056,7 +3794,7 @@ task.spawn(function()
 end)
 
 -- ============================================================================
--- 8. START ALL FULL-AUTO WORKERS IMMEDIATELY
+-- 11. START ALL FULL-AUTO WORKERS IMMEDIATELY
 -- ============================================================================
 registerTeleportAutoReload()
 task.spawn(initCaptchaWatcher)
@@ -3066,9 +3804,14 @@ task.spawn(runMatchLoop)
 
 Rayfield:LoadConfiguration()
 Config.Paused = false
+Config.RecordMacroEnabled = false
 setAutoPlaceEnabled(true)
 activePathPercent = Config.PathPercent
-loadMacroFromJSON(Config.SelectedMacroName)
+refreshAllMacroDropdowns(Config.SelectedMacroName)
+if Config.SelectedMacroName and Config.SelectedMacroName ~= "--" then
+    loadMacroFromFile(Config.SelectedMacroName)
+end
+updateOtherMapsAssignedUI()
 
 task.delay(0.8, function()
     if isInstanceAlive() and not Config.Paused and Config.ActiveFarmMode == "Summer Event" and isInLobby() then
