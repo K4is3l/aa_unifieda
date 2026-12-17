@@ -1817,65 +1817,77 @@ function Fn.getEquippedUnitsInfo()
 
         if unitsContainer then
             for _, child in ipairs(unitsContainer:GetChildren()) do
-                if child:IsA("GuiObject") and child.Visible and child.AbsoluteSize.X > 20 and child.AbsoluteSize.Y > 20 then
+                if child:IsA("GuiObject") and child.AbsoluteSize.X > 15 and child.AbsoluteSize.Y > 15 then
                     table.insert(slotFrames, child)
                 end
             end
         else
             for _, desc in ipairs(spawnUnitsGui:GetDescendants()) do
-                if desc:IsA("GuiButton") and Fn.isGuiActuallyVisible(desc) and desc.AbsoluteSize.X > 35 and desc.AbsoluteSize.Y > 35 then
+                if desc:IsA("GuiButton") and Fn.isGuiActuallyVisible(desc) and desc.AbsoluteSize.X > 30 and desc.AbsoluteSize.Y > 30 then
                     table.insert(slotFrames, desc)
                 end
             end
         end
 
         table.sort(slotFrames, function(a, b)
-            if a.LayoutOrder ~= b.LayoutOrder and (a.LayoutOrder > 0 or b.LayoutOrder > 0) then
-                return a.LayoutOrder < b.LayoutOrder
+            local orderA = (a.LayoutOrder > 0 and a.LayoutOrder) or tonumber(a.Name:match("%d+")) or 99
+            local orderB = (b.LayoutOrder > 0 and b.LayoutOrder) or tonumber(b.Name:match("%d+")) or 99
+            if orderA ~= orderB then
+                return orderA < orderB
             end
             return a.AbsolutePosition.X < b.AbsolutePosition.X
         end)
 
         for idx, slotObj in ipairs(slotFrames) do
-            if idx <= 6 then
-                local meta = { slotUUID = nil, costVal = nil, unitName = nil }
-                Fn.scanSlotMetadata(slotObj, meta)
-                for _, item in ipairs(slotObj:GetDescendants()) do
-                    Fn.scanSlotMetadata(item, meta)
+            local explicitSlot = tonumber(slotObj.Name:match("^Slot[_%s-]*([1-6])$"))
+                or ((slotObj.LayoutOrder >= 1 and slotObj.LayoutOrder <= 6) and slotObj.LayoutOrder)
+                or idx
+            local slotIdx = math.clamp(explicitSlot, 1, 6)
+
+            local meta = { slotUUID = nil, costVal = nil, unitName = nil }
+            Fn.scanSlotMetadata(slotObj, meta)
+            for _, item in ipairs(slotObj:GetDescendants()) do
+                Fn.scanSlotMetadata(item, meta)
+            end
+
+            local clickBtn = slotObj:IsA("GuiButton") and slotObj or slotObj:FindFirstChildWhichIsA("GuiButton", true)
+            local hasVisual = (slotObj:FindFirstChildWhichIsA("ViewportFrame", true) ~= nil)
+                or (slotObj:FindFirstChildWhichIsA("ImageLabel", true) ~= nil)
+                or (slotObj:FindFirstChildWhichIsA("ImageButton", true) ~= nil)
+            local hasText = false
+            for _, lbl in ipairs(slotObj:GetDescendants()) do
+                if lbl:IsA("TextLabel") and Fn.isGuiActuallyVisible(lbl) and lbl.Text:gsub("%s+", "") ~= "" then
+                    hasText = true
+                    break
                 end
+            end
 
-                local clickBtn = slotObj:IsA("GuiButton") and slotObj or slotObj:FindFirstChildWhichIsA("GuiButton", true)
-                local hasVisual = (slotObj:FindFirstChildWhichIsA("ViewportFrame", true) ~= nil)
-                    or (slotObj:FindFirstChildWhichIsA("ImageLabel", true) ~= nil)
-                    or (slotObj:FindFirstChildWhichIsA("ImageButton", true) ~= nil)
-                local hasText = false
-                for _, lbl in ipairs(slotObj:GetDescendants()) do
-                    if lbl:IsA("TextLabel") and Fn.isGuiActuallyVisible(lbl) and lbl.Text:gsub("%s+", "") ~= "" then
-                        hasText = true
-                        break
-                    end
-                end
+            -- Include visible frames or slots with UUID/cost so slot 3 isn't dropped when visible
+            local hasUnit = (meta.slotUUID ~= nil)
+                or (meta.costVal ~= nil)
+                or (Fn.isGuiActuallyVisible(slotObj) and (clickBtn ~= nil or hasVisual or hasText))
 
-                local hasUnit = (meta.slotUUID ~= nil) or (meta.costVal ~= nil) or (clickBtn ~= nil and (hasVisual or hasText))
-
-                if hasUnit then
-                    local finalUUID = meta.slotUUID or ("SLOT_" .. tostring(idx))
-                    if not seen[finalUUID] then
-                        seen[finalUUID] = true
-                        table.insert(units, {
-                            uuid = finalUUID,
-                            unitName = meta.unitName or ("Slot " .. tostring(idx)),
-                            slotIndex = idx,
-                            isHill = Fn.detectUnitPlacementType(slotObj) or (S.slotHillOverrides[idx] == true),
-                            cost = meta.costVal or 0,
-                            hotbarButton = clickBtn,
-                            useHotbarKey = (meta.slotUUID == nil)
-                        })
-                    end
+            if hasUnit then
+                local finalUUID = meta.slotUUID or ("SLOT_" .. tostring(slotIdx))
+                if not seen[finalUUID] then
+                    seen[finalUUID] = true
+                    table.insert(units, {
+                        uuid = finalUUID,
+                        unitName = meta.unitName or ("Slot " .. tostring(slotIdx)),
+                        slotIndex = slotIdx,
+                        isHill = Fn.detectUnitPlacementType(slotObj) or (S.slotHillOverrides[slotIdx] == true),
+                        cost = meta.costVal or 0,
+                        hotbarButton = clickBtn,
+                        useHotbarKey = (meta.slotUUID == nil)
+                    })
                 end
             end
         end
     end
+
+    table.sort(units, function(a, b)
+        return a.slotIndex < b.slotIndex
+    end)
 
     if #units == 0 then
         for _, uuid in ipairs(S.learnedUnitUUIDs) do
@@ -3209,7 +3221,7 @@ function Fn.checkUnitObstructionAtPos(pos)
             if ok and pivot then
                 local dist = (pivot - pos).Magnitude
                 local owned = Fn.isOwnedByLocalPlayer(unitModel)
-                local minSpacing = owned and 3.0 or 4.2
+                local minSpacing = owned and 2.5 or 3.8
                 if dist < minSpacing then
                     if not owned then
                         blockedByOtherPlayer = true
@@ -3323,7 +3335,7 @@ function Fn.findBestPocketPositionAtPoint(pointOnPath, forwardDir, isHillUnit)
 
     if isHillUnit then
         local maxCliffR = math.min(Config.CliffSearchRadius or 12, 12)
-        for radius = 3, maxCliffR, 1.5 do
+        for radius = 2, maxCliffR, 1.5 do
             for angleDeg = 0, 340, 20 do
                 local rad = math.rad(angleDeg)
                 local sampleXZ = exactRoadAnchor + Vector3.new(math.cos(rad) * radius, 0, math.sin(rad) * radius)
@@ -3354,13 +3366,15 @@ function Fn.findBestPocketPositionAtPoint(pointOnPath, forwardDir, isHillUnit)
         end
     end
 
-    local baseOffset = math.clamp(tonumber(Config.PathSideOffset) or 3.5, 2.5, 7.5)
+    -- Keep tighter inward/circle-hugging distances first so units stay close to the marker ring
+    local configuredOffset = math.clamp(tonumber(Config.PathSideOffset) or 3.5, 1.5, 7.5)
+    local innerOffset = math.max(1.5, configuredOffset - 1.2)
     local sideDistances = {
-        baseOffset,
-        baseOffset + 1.0,
-        baseOffset + 2.0
+        innerOffset,
+        configuredOffset,
+        configuredOffset + 1.0
     }
-    local alongOffsets = { 0, 1.2, -1.2, 2.4, -2.4 }
+    local alongOffsets = { 0, 1.0, -1.0, 2.0, -2.0 }
 
     for _, along in ipairs(alongOffsets) do
         for _, sideDist in ipairs(sideDistances) do
@@ -3836,7 +3850,7 @@ function Fn.runSmartPathPlacement()
         S.smartPlacedCounts[slotIdx] = S.smartPlacedCounts[slotIdx] or 0
 
         local lastAttempt = S.slotLastAttemptTime[slotIdx] or 0
-        local cooldownReady = (os.clock() - lastAttempt) >= 0.9
+        local cooldownReady = (os.clock() - lastAttempt) >= 0.45
 
         if targetMax > 0 and S.smartPlacedCounts[slotIdx] < targetMax and not S.slotCappedInGame[slotIdx] and cooldownReady then
             S.slotLastAttemptTime[slotIdx] = os.clock()
