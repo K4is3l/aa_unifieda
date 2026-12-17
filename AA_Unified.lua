@@ -1,5 +1,5 @@
 -- ============================================================================
--- ANIME ADVENTURES: UNIFIED RAYFIELD HUB (v4.8 — FIXED STATE ASSIGNMENTS + LUAU LOCAL LIMIT)
+-- ANIME ADVENTURES: UNIFIED RAYFIELD HUB (v4.9 — LIVE PATH READER + TIGHT SMART PATH)
 -- ============================================================================
 
 local env = (getgenv and getgenv()) or _G
@@ -24,6 +24,7 @@ local CoreGui = game:GetService("CoreGui")
 local LocalPlayer = Players.LocalPlayer
 local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
 
+local SCRIPT_VERSION = "v4.9"
 local SUMMER_POD_FALLBACK_POS = Vector3.new(23016.24, 1024.72, -108423.27)
 local ROOT_FOLDER = "AA_Unified_Hub"
 local MACRO_FOLDER = "AA_Unified_Hub/Macros"
@@ -66,6 +67,7 @@ local OTHER_MAPS_LIST = {
     "Entertainment District"
 }
 
+S.Version = SCRIPT_VERSION
 S.InstanceId = tostring(os.clock()) .. "_" .. tostring(math.random(100000, 999999))
 env.AA_UnifiedHub_InstanceId = S.InstanceId
 S.SessionStartTime = os.clock()
@@ -75,6 +77,8 @@ S.ActiveConnections = {}
 S.RayfieldInstance = nil
 S.RayfieldScreenGui = nil
 S.PathMarkerPart = nil
+S.PathLineFolder = nil
+S.LastDrawnPathKey = ""
 S.LastMarkerPosition = nil
 
 function Fn.isInstanceAlive()
@@ -88,6 +92,20 @@ function Fn.trackConnection(conn)
     return conn
 end
 
+function Fn.destroyPathLine()
+    if S.PathLineFolder then
+        pcall(function()
+            S.PathLineFolder:Destroy()
+        end)
+        S.PathLineFolder = nil
+    end
+    local existingLine = workspace:FindFirstChild("AA_SmartPathLine")
+    if existingLine then
+        pcall(function() existingLine:Destroy() end)
+    end
+    S.LastDrawnPathKey = ""
+end
+
 function Fn.destroyPathMarker()
     if S.PathMarkerPart then
         pcall(function()
@@ -99,6 +117,7 @@ function Fn.destroyPathMarker()
     if existing then
         pcall(function() existing:Destroy() end)
     end
+    Fn.destroyPathLine()
 end
 
 Fn.trackConnection(RunService.RenderStepped:Connect(function(dt)
@@ -149,11 +168,12 @@ local Config = {
     MinTeamPlayers = 1,
     MaxTeamPlayers = 4,
 
-    -- Smart Path Settings
+    -- Smart Path Settings (v4.9)
     PathPercent = 20,
     PathFallbackStep = 5,
-    PathSideOffset = 4.5,
+    PathSideOffset = 4.0,
     ShowPathMarker = true,
+    ShowPathLine = true,
     MarkerSize = 10,
     CliffSearchRadius = 20,
     SlotMaxUnits = { 3, 1, 3, 3, 1, 1 },
@@ -337,7 +357,7 @@ function Fn.sendDiscordWebhook(title, description, colorDecimal, fields, pingCon
     end
 
     local payload = {
-        username = "Anime Adventures Hub",
+        username = "Anime Adventures Hub " .. SCRIPT_VERSION,
         content = (pingContent and pingContent ~= "") and pingContent or nil,
         embeds = {
             {
@@ -346,7 +366,7 @@ function Fn.sendDiscordWebhook(title, description, colorDecimal, fields, pingCon
                 color = colorDecimal or 3447003,
                 fields = fields or {},
                 footer = {
-                    text = "Player: " .. LocalPlayer.Name .. " • " .. os.date("%Y-%m-%d %H:%M:%S")
+                    text = SCRIPT_VERSION .. " • Player: " .. LocalPlayer.Name .. " • " .. os.date("%Y-%m-%d %H:%M:%S")
                 }
             }
         }
@@ -1214,17 +1234,22 @@ S.smartPlacedCounts = {}
 S.slotHillOverrides = {}
 S.slotCappedInGame = {}
 S.slotConsecutiveFailsAfterPlace = {}
+S.slotSpotFails = {}
 S.slotLastAttemptTime = {}
+S.anchorConsecutiveBlocked = 0
 
 S.learnedUnitUUIDs = {}
 S.cachedMapWaypoints = nil
 S.cachedPathSourceLabel = "Scanning..."
+S.cachedPathPriority = 99
 S.lastMapScanTime = 0
 S.liveEnemyTrail = {}
+S.bestLiveEnemyTrail = {}
 S.trackedEnemyModel = nil
 
 -- UI Label / Dropdown Refs
 S.InGameStatusLabel = nil
+S.PathDiagLabel = nil
 S.MacroStateLabel = nil
 S.MacroStepProgressLabel = nil
 S.MacroStepsListLabel = nil
@@ -1569,12 +1594,46 @@ function Fn.updateInGameStatus(text)
     end
 end
 
+function Fn.updatePathDiagUI()
+    if not Fn.isInstanceAlive() or not S.PathDiagLabel then return end
+    local count = (S.cachedMapWaypoints and #S.cachedMapWaypoints) or 0
+    pcall(function()
+        S.PathDiagLabel:Set(string.format(
+            "Path: %s  |  Nodes: %d  |  Anchor: %d%%",
+            tostring(S.cachedPathSourceLabel or "Scanning..."),
+            count,
+            math.floor(tonumber(S.activePathPercent) or 0)
+        ))
+    end)
+end
+
+function Fn.getUnitsFolder()
+    return workspace:FindFirstChild("_UNITS") or workspace:FindFirstChild("Units")
+end
+
+function Fn.getEnemiesFolder()
+    return workspace:FindFirstChild("_ENEMIES") or workspace:FindFirstChild("Enemies")
+end
+
 function Fn.getCurrentYen()
+    -- Check Anime Adventures LocalPlayer._stats.resource first
+    local pStats = LocalPlayer:FindFirstChild("_stats")
+    if pStats then
+        for _, key in ipairs({ "resource", "money", "yen", "cash", "gold" }) do
+            local valObj = pStats:FindFirstChild(key)
+            if valObj and (valObj:IsA("IntValue") or valObj:IsA("NumberValue")) then
+                local v = tonumber(valObj.Value)
+                if v then return v end
+            end
+        end
+    end
+
     local leaderstats = LocalPlayer:FindFirstChild("leaderstats")
     if leaderstats then
         for _, child in ipairs(leaderstats:GetChildren()) do
             local n = child.Name:lower()
-            if (n:find("money") or n:find("yen") or n:find("cash") or n:find("gold")) and (child:IsA("IntValue") or child:IsA("NumberValue")) then
+            if (n:find("money") or n:find("yen") or n:find("cash") or n:find("gold") or n:find("resource"))
+                and (child:IsA("IntValue") or child:IsA("NumberValue")) then
                 return tonumber(child.Value) or 0
             end
         end
@@ -1582,15 +1641,23 @@ function Fn.getCurrentYen()
 
     local spawnUnitsGui = PlayerGui:FindFirstChild("spawn_units")
     if spawnUnitsGui then
+        local bestYen = nil
         for _, lbl in ipairs(spawnUnitsGui:GetDescendants()) do
             if lbl:IsA("TextLabel") and Fn.isGuiActuallyVisible(lbl) then
-                local clean = lbl.Text:gsub(",", ""):gsub("%s+", "")
-                local yenNum = clean:match("^¥?(%d+)$") or clean:match("^(%d+)¥$")
-                if yenNum and tonumber(yenNum) then
-                    return tonumber(yenNum)
+                local raw = lbl.Text
+                local clean = raw:gsub(",", ""):gsub("%s+", "")
+                if clean:find("¥") then
+                    local yenNum = clean:match("^¥?(%d+)$") or clean:match("^(%d+)¥$")
+                    if yenNum and tonumber(yenNum) then
+                        local num = tonumber(yenNum)
+                        if not bestYen or num > bestYen then
+                            bestYen = num
+                        end
+                    end
                 end
             end
         end
+        if bestYen then return bestYen end
     end
 
     return 0
@@ -1604,39 +1671,88 @@ function Fn.getCurrentWave()
     return 0
 end
 
-function Fn.isOwnedByLocalPlayer(unitModel)
-    if not unitModel then return false end
-    local ownerObj = unitModel:FindFirstChild("Owner")
-        or (unitModel:FindFirstChild("_stats") and unitModel._stats:FindFirstChild("owner"))
-        or unitModel:FindFirstChild("_stats")
-
-    if ownerObj then
-        if ownerObj:IsA("ObjectValue") then
-            return ownerObj.Value == LocalPlayer
-        elseif ownerObj:IsA("IntValue") or ownerObj:IsA("NumberValue") then
-            return ownerObj.Value == LocalPlayer.UserId
-        elseif ownerObj:IsA("StringValue") then
-            return ownerObj.Value == LocalPlayer.Name or ownerObj.Value == tostring(LocalPlayer.UserId)
-        end
-    end
-
-    local attrOwner = unitModel:GetAttribute("Owner") or unitModel:GetAttribute("owner")
-    if attrOwner ~= nil then
-        return tostring(attrOwner) == LocalPlayer.Name or tostring(attrOwner) == tostring(LocalPlayer.UserId)
+function Fn.matchesLocalPlayerValue(obj)
+    if not obj then return false end
+    if obj:IsA("ObjectValue") then
+        return obj.Value == LocalPlayer
+    elseif obj:IsA("IntValue") or obj:IsA("NumberValue") then
+        return obj.Value == LocalPlayer.UserId
+    elseif obj:IsA("StringValue") then
+        local v = tostring(obj.Value)
+        return v == LocalPlayer.Name or v == LocalPlayer.DisplayName or v == tostring(LocalPlayer.UserId)
     end
     return false
 end
 
+function Fn.isOwnedByLocalPlayer(unitModel)
+    if not unitModel then return false end
+
+    local statsFolder = unitModel:FindFirstChild("_stats")
+    if statsFolder then
+        for _, fieldName in ipairs({ "player", "owner", "Player", "Owner", "user_id", "userid" }) do
+            local obj = statsFolder:FindFirstChild(fieldName)
+            if obj and Fn.matchesLocalPlayerValue(obj) then
+                return true
+            end
+        end
+    end
+
+    for _, fieldName in ipairs({ "Owner", "owner", "Player", "player" }) do
+        local directObj = unitModel:FindFirstChild(fieldName)
+        if directObj and Fn.matchesLocalPlayerValue(directObj) then
+            return true
+        end
+    end
+
+    for _, attrName in ipairs({ "Owner", "owner", "Player", "player", "OwnerId", "owner_id", "UserId" }) do
+        local attrVal = unitModel:GetAttribute(attrName)
+        if attrVal ~= nil then
+            local s = tostring(attrVal)
+            if s == LocalPlayer.Name or s == LocalPlayer.DisplayName or s == tostring(LocalPlayer.UserId) then
+                return true
+            end
+        end
+    end
+
+    return false
+end
+
 function Fn.countMyPlacedUnits()
-    local unitsFolder = workspace:FindFirstChild("_UNITS") or workspace:FindFirstChild("Units")
+    local unitsFolder = Fn.getUnitsFolder()
     if not unitsFolder then return 0 end
     local count = 0
     for _, model in ipairs(unitsFolder:GetChildren()) do
-        if Fn.isOwnedByLocalPlayer(model) then
+        if model:IsA("Model") and Fn.isOwnedByLocalPlayer(model) then
             count += 1
         end
     end
     return count
+end
+
+function Fn.countAllPlacedUnits()
+    local unitsFolder = Fn.getUnitsFolder()
+    if not unitsFolder then return 0 end
+    local count = 0
+    for _, model in ipairs(unitsFolder:GetChildren()) do
+        if model:IsA("Model") then
+            count += 1
+        end
+    end
+    return count
+end
+
+function Fn.hasNewUnitNearPosition(worldPos, maxRadius, previousModels)
+    local unitsFolder = Fn.getUnitsFolder()
+    if not unitsFolder or not worldPos then return false end
+    for _, model in ipairs(unitsFolder:GetChildren()) do
+        if model:IsA("Model") and not previousModels[model] then
+            local ok, pivot = pcall(function() return model:GetPivot().Position end)
+            if ok and pivot and (pivot - worldPos).Magnitude <= (maxRadius or 7.5) then
+                return true
+            end
+        end
+    end
+    return false
 end
 
 function Fn.isStrictGUID(str)
@@ -1660,6 +1776,32 @@ function Fn.detectUnitPlacementType(slotContainer)
         end
     end
     return false
+end
+
+function Fn.scanSlotMetadata(item, state)
+    if item.GetAttributes then
+        for k, v in pairs(item:GetAttributes()) do
+            local s = tostring(v)
+            if Fn.isStrictGUID(s) or (tostring(k):lower():find("uuid") and #s >= 8) then
+                state.slotUUID = s
+            elseif tostring(k):lower():find("name") and #s >= 2 and not s:find("Slot") then
+                state.unitName = s
+            end
+        end
+    end
+    if item:IsA("StringValue") then
+        local val = tostring(item.Value)
+        if Fn.isStrictGUID(val) or (item.Name:lower():find("uuid") and #val >= 8) then
+            state.slotUUID = val
+        elseif (item.Name:lower():find("unit") or item.Name:lower():find("id")) and #val >= 2 then
+            state.unitName = val
+        end
+    elseif item:IsA("TextLabel") and Fn.isGuiActuallyVisible(item) then
+        local num = tonumber((item.Text:gsub(",", ""):match("%d+")))
+        if num and num >= 50 and num <= 100000 then
+            state.costVal = num
+        end
+    end
 end
 
 function Fn.getEquippedUnitsInfo()
@@ -1695,51 +1837,27 @@ function Fn.getEquippedUnitsInfo()
 
         for idx, slotObj in ipairs(slotFrames) do
             if idx <= 6 then
-                local slotUUID = nil
-                local costVal = nil
-                local unitName = nil
-
-                for _, item in ipairs({ slotObj, unpack(slotObj:GetDescendants()) }) do
-                    if item.GetAttributes then
-                        for k, v in pairs(item:GetAttributes()) do
-                            local s = tostring(v)
-                            if Fn.isStrictGUID(s) or (tostring(k):lower():find("uuid") and #s >= 8) then
-                                slotUUID = s
-                            elseif tostring(k):lower():find("name") and #s >= 2 and not s:find("Slot") then
-                                unitName = s
-                            end
-                        end
-                    end
-                    if item:IsA("StringValue") then
-                        local val = tostring(item.Value)
-                        if Fn.isStrictGUID(val) or (item.Name:lower():find("uuid") and #val >= 8) then
-                            slotUUID = val
-                        elseif (item.Name:lower():find("unit") or item.Name:lower():find("id")) and #val >= 2 then
-                            unitName = val
-                        end
-                    elseif item:IsA("TextLabel") and Fn.isGuiActuallyVisible(item) then
-                        local num = tonumber((item.Text:gsub(",", ""):match("%d+")))
-                        if num and num >= 50 and num <= 100000 then
-                            costVal = num
-                        end
-                    end
+                local meta = { slotUUID = nil, costVal = nil, unitName = nil }
+                Fn.scanSlotMetadata(slotObj, meta)
+                for _, item in ipairs(slotObj:GetDescendants()) do
+                    Fn.scanSlotMetadata(item, meta)
                 end
 
                 local clickBtn = slotObj:IsA("GuiButton") and slotObj or slotObj:FindFirstChildWhichIsA("GuiButton", true)
-                local hasUnit = (slotUUID ~= nil) or (costVal ~= nil) or (clickBtn ~= nil and slotObj:FindFirstChildWhichIsA("ViewportFrame", true) ~= nil)
+                local hasUnit = (meta.slotUUID ~= nil) or (meta.costVal ~= nil) or (clickBtn ~= nil and slotObj:FindFirstChildWhichIsA("ViewportFrame", true) ~= nil)
 
                 if hasUnit then
-                    local finalUUID = slotUUID or ("SLOT_" .. tostring(idx))
+                    local finalUUID = meta.slotUUID or ("SLOT_" .. tostring(idx))
                     if not seen[finalUUID] then
                         seen[finalUUID] = true
                         table.insert(units, {
                             uuid = finalUUID,
-                            unitName = unitName or ("Slot " .. tostring(idx)),
+                            unitName = meta.unitName or ("Slot " .. tostring(idx)),
                             slotIndex = idx,
                             isHill = Fn.detectUnitPlacementType(slotObj) or (S.slotHillOverrides[idx] == true),
-                            cost = costVal or 0,
+                            cost = meta.costVal or 0,
                             hotbarButton = clickBtn,
-                            useHotbarKey = (slotUUID == nil)
+                            useHotbarKey = (meta.slotUUID == nil)
                         })
                     end
                 end
@@ -2006,14 +2124,16 @@ function Fn.initMacroRecorderHook()
 end
 
 -- ============================================================================
--- 9. PLACEMENT EXECUTION, SMART PATH & REPLAY
+-- 9. PLACEMENT EXECUTION, v4.9 LIVE SMART PATH & REPLAY
 -- ============================================================================
 function Fn.resetSmartPlacementTracking()
     S.allUnitsPlacedLocked = false
     S.smartPlacedCounts = {}
     S.slotCappedInGame = {}
     S.slotConsecutiveFailsAfterPlace = {}
+    S.slotSpotFails = {}
     S.slotLastAttemptTime = {}
+    S.anchorConsecutiveBlocked = 0
     S.rejectedPocketCoords = {}
     S.activePathPercent = Config.PathPercent
     S.crowdedStepAttempts = 0
@@ -2029,6 +2149,7 @@ function Fn.stepDownPathPercentOnCrowded()
         S.activePathPercent = Config.PathPercent
         S.crowdedStepAttempts = 0
         S.rejectedPocketCoords = {}
+        Fn.updatePathDiagUI()
         return S.activePathPercent
     end
 
@@ -2037,22 +2158,24 @@ function Fn.stepDownPathPercentOnCrowded()
         nextPct = 100
     end
     S.activePathPercent = nextPct
+    Fn.updatePathDiagUI()
     return S.activePathPercent
 end
 
 function Fn.recordRejectedCoord(pos)
     for _, entry in ipairs(S.rejectedPocketCoords) do
-        if (entry.pos - pos).Magnitude < 3.0 then
+        if (entry.pos - pos).Magnitude < 2.8 then
             entry.fails += 1
-            return
+            return entry.fails
         end
     end
     table.insert(S.rejectedPocketCoords, { pos = pos, fails = 1 })
+    return 1
 end
 
 function Fn.isCoordRejected(pos)
     for _, entry in ipairs(S.rejectedPocketCoords) do
-        if entry.fails >= 1 and (entry.pos - pos).Magnitude < 3.0 then
+        if entry.fails >= 2 and (entry.pos - pos).Magnitude < 2.8 then
             return true
         end
     end
@@ -2073,31 +2196,143 @@ function Fn.didGameShowMaxCapAlert()
     return false
 end
 
+function Fn.isIgnoredPathContainer(inst)
+    if not inst then return true end
+    local n = inst.Name:lower()
+    if n == "aa_smartpathmarker" or n == "aa_smartpathline"
+        or n == "_units" or n == "units"
+        or n == "_enemies" or n == "enemies"
+        or n == "_lobbies" or n == "lobbies"
+        or n == "effects" or n == "_effects" or n == "vfx"
+        or n == "debris" or n == "camera" or n == "terrain" then
+        return true
+    end
+    if LocalPlayer.Character and (inst == LocalPlayer.Character or inst:IsDescendantOf(LocalPlayer.Character)) then
+        return true
+    end
+    return false
+end
+
+function Fn.isInsideIgnoredAncestor(inst)
+    local cur = inst
+    while cur and cur ~= workspace do
+        if Fn.isIgnoredPathContainer(cur) then
+            return true
+        end
+        cur = cur.Parent
+    end
+    return false
+end
+
+function Fn.extractPositionFromInstance(obj)
+    if not obj then return nil end
+    local ok, pos = pcall(function()
+        if obj:IsA("BasePart") then
+            return obj.Position
+        elseif obj:IsA("Attachment") then
+            return obj.WorldPosition
+        elseif obj:IsA("Vector3Value") then
+            return obj.Value
+        elseif obj:IsA("CFrameValue") then
+            return obj.Value.Position
+        elseif obj:IsA("Model") then
+            return obj:GetPivot().Position
+        end
+        return nil
+    end)
+    if ok and typeof(pos) == "Vector3" and pos.X == pos.X and pos.Y == pos.Y and pos.Z == pos.Z then
+        return pos
+    end
+    return nil
+end
+
+function Fn.getFirstLiveEnemyModel()
+    local enemiesFolder = Fn.getEnemiesFolder()
+    if not enemiesFolder then return nil end
+
+    -- Anime Adventures commonly nests enemies under _ENEMIES.Client or _ENEMIES.Server
+    local preferredContainers = {}
+    local clientSub = enemiesFolder:FindFirstChild("Client")
+    local serverSub = enemiesFolder:FindFirstChild("Server")
+    if clientSub then table.insert(preferredContainers, clientSub) end
+    if serverSub then table.insert(preferredContainers, serverSub) end
+    table.insert(preferredContainers, enemiesFolder)
+
+    for _, container in ipairs(preferredContainers) do
+        if container then
+            for _, child in ipairs(container:GetChildren()) do
+                if child:IsA("Model") and child.Parent then
+                    local hrp = child:FindFirstChild("HumanoidRootPart") or child.PrimaryPart or child:FindFirstChildWhichIsA("BasePart")
+                    if hrp then
+                        return child
+                    end
+                end
+            end
+        end
+    end
+    return nil
+end
+
 function Fn.sampleLiveEnemyPath()
     if not Fn.isInActiveMatch() then return end
-    local enemiesFolder = workspace:FindFirstChild("_ENEMIES") or workspace:FindFirstChild("Enemies")
-    if not enemiesFolder then return end
 
     if not S.trackedEnemyModel or not S.trackedEnemyModel.Parent then
-        local candidates = enemiesFolder:GetChildren()
-        if #candidates > 0 then
-            S.trackedEnemyModel = candidates[1]
+        if #S.liveEnemyTrail > #S.bestLiveEnemyTrail then
+            S.bestLiveEnemyTrail = S.liveEnemyTrail
         end
+        S.liveEnemyTrail = {}
+        S.trackedEnemyModel = Fn.getFirstLiveEnemyModel()
     end
 
     if S.trackedEnemyModel and S.trackedEnemyModel.Parent then
-        local pos = S.trackedEnemyModel:GetPivot().Position
+        local pos = Fn.extractPositionFromInstance(S.trackedEnemyModel)
+        if not pos then return end
         local lastPt = S.liveEnemyTrail[#S.liveEnemyTrail]
-        if not lastPt or (pos - lastPt).Magnitude >= 2.5 then
-            if not lastPt or (pos - lastPt).Magnitude < 120 then
+        if not lastPt then
+            table.insert(S.liveEnemyTrail, pos)
+        else
+            local stepDist = (pos - lastPt).Magnitude
+            if stepDist >= 2.5 and stepDist <= 45 then
                 table.insert(S.liveEnemyTrail, pos)
+                if #S.liveEnemyTrail > #S.bestLiveEnemyTrail then
+                    S.bestLiveEnemyTrail = {}
+                    for i, p in ipairs(S.liveEnemyTrail) do
+                        S.bestLiveEnemyTrail[i] = p
+                    end
+                end
+            elseif stepDist > 45 then
+                -- Enemy respawned/teleported; preserve best continuous path instead of drawing a jump line
+                S.trackedEnemyModel = nil
+                S.liveEnemyTrail = {}
             end
         end
     end
 end
 
-function Fn.validateWaypointChain(orderedPoints, playerPos)
+function Fn.dedupeAndCleanChain(points)
+    local cleaned = {}
+    for _, pt in ipairs(points or {}) do
+        if typeof(pt) == "Vector3" and pt.X == pt.X and pt.Y == pt.Y and pt.Z == pt.Z then
+            local prev = cleaned[#cleaned]
+            if not prev or (pt - prev).Magnitude >= 0.75 then
+                table.insert(cleaned, pt)
+            end
+        end
+    end
+    return cleaned
+end
+
+function Fn.getChainLength(points)
+    local total = 0
+    for i = 1, #points - 1 do
+        total += (points[i + 1] - points[i]).Magnitude
+    end
+    return total
+end
+
+function Fn.validateWaypointChain(orderedPoints, playerPos, maxStep)
     if not orderedPoints or #orderedPoints < 2 then return false end
+    local stepCap = maxStep or 260
 
     if playerPos then
         local minDistToPlayer = math.huge
@@ -2105,14 +2340,14 @@ function Fn.validateWaypointChain(orderedPoints, playerPos)
             local d = (pt - playerPos).Magnitude
             if d < minDistToPlayer then minDistToPlayer = d end
         end
-        if minDistToPlayer > 550 then
+        if minDistToPlayer > 650 then
             return false
         end
     end
 
     for i = 1, #orderedPoints - 1 do
         local stepDist = (orderedPoints[i + 1] - orderedPoints[i]).Magnitude
-        if stepDist > 260 then
+        if stepDist > stepCap then
             return false
         end
     end
@@ -2120,93 +2355,694 @@ function Fn.validateWaypointChain(orderedPoints, playerPos)
     return true
 end
 
-function Fn.discoverStrictMapWaypoints()
-    local hrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
-    local playerPos = hrp and hrp.Position or nil
-
-    local searchRoots = {}
-    if workspace:FindFirstChild("_MAP") then table.insert(searchRoots, workspace._MAP) end
-    if workspace:FindFirstChild("Map") then table.insert(searchRoots, workspace.Map) end
-    table.insert(searchRoots, workspace)
-
-    local validChains = {}
-    for _, root in ipairs(searchRoots) do
-        for _, container in ipairs(root:GetDescendants()) do
-            if container:IsA("Folder") or container:IsA("Model") then
-                local numbered = {}
-                local maxIdx = 0
-                for _, child in ipairs(container:GetChildren()) do
-                    if child:IsA("BasePart") or child:IsA("Attachment") then
-                        local numStr = child.Name:match("^(%d+)$")
-                            or child.Name:match("^[Ww]aypoint[%s_%-]*(%d+)$")
-                            or child.Name:match("^[Nn]ode[%s_%-]*(%d+)$")
-                            or child.Name:match("^[Pp]oint[%s_%-]*(%d+)$")
-                        local idx = tonumber(numStr)
-                        if idx and idx >= 1 and idx <= 200 then
-                            local pos = child:IsA("BasePart") and child.Position or child.WorldPosition
-                            numbered[idx] = pos
-                            if idx > maxIdx then maxIdx = idx end
-                        end
-                    end
-                end
-
-                if maxIdx >= 3 and numbered[1] and numbered[2] and numbered[3] then
-                    local chain = {}
-                    for i = 1, maxIdx do
-                        if numbered[i] then
-                            table.insert(chain, numbered[i])
-                        else
-                            break
-                        end
-                    end
-                    if #chain >= 3 and Fn.validateWaypointChain(chain, playerPos) then
-                        table.insert(validChains, chain)
-                    end
-                end
-            end
+function Fn.computeNameAffinityScore(inst)
+    local score = 0
+    local cur = inst
+    local depth = 0
+    while cur and cur ~= workspace and depth < 5 do
+        local n = cur.Name:lower()
+        if n == "_bases" or n == "bases" or n == "_map_config" then score += 45
+        elseif n == "lanes" or n:find("lane") then score += 40
+        elseif n:find("waypoint") or n:find("_wp") then score += 40
+        elseif n:find("path") then score += 35
+        elseif n:find("track") or n:find("route") or n:find("road") then score += 22
+        elseif n:find("node") or n:find("pve") then score += 18
+        elseif n:find("mob") or n:find("enemy") or n:find("walk") then score += 14
+        elseif n:find("decor") or n:find("prop") or n:find("tree") or n:find("building") or n:find("rock") then score -= 50
+        elseif n:find("fence") or n:find("rail") or n:find("lamp") or n:find("pillar") or n:find("window") then score -= 45
         end
-        if #validChains > 0 then break end
+        cur = cur.Parent
+        depth += 1
     end
-
-    table.sort(validChains, function(a, b) return #a > #b end)
-    if validChains[1] then
-        return validChains[1], "Map Nodes (" .. #validChains[1] .. " pts)"
-    end
-
-    if #S.liveEnemyTrail >= 3 and Fn.validateWaypointChain(S.liveEnemyTrail, playerPos) then
-        return S.liveEnemyTrail, "Live Enemy Path (" .. #S.liveEnemyTrail .. " pts)"
-    end
-
-    local spawnPos, basePos
-    local mapRoot = workspace:FindFirstChild("_MAP") or workspace:FindFirstChild("Map") or workspace
-    for _, obj in ipairs(mapRoot:GetDescendants()) do
-        if obj:IsA("BasePart") then
-            local n = obj.Name:lower()
-            if not spawnPos and (n:find("enemyspawn") or n:find("mobspawn") or n == "spawn" or n:find("portal_spawn")) then
-                if not playerPos or (obj.Position - playerPos).Magnitude < 450 then
-                    spawnPos = obj.Position
-                end
-            elseif not basePos and (n == "base" or n == "goal" or n == "end" or n:find("nexus") or n:find("crystal")) then
-                if not playerPos or (obj.Position - playerPos).Magnitude < 450 then
-                    basePos = obj.Position
-                end
-            end
-        end
-    end
-
-    if spawnPos and basePos and (spawnPos - basePos).Magnitude > 10 and (spawnPos - basePos).Magnitude < 450 then
-        return { spawnPos, basePos }, "Spawn -> Base"
-    end
-
-    return nil, "Waiting for Wave / Path..."
+    return score
 end
 
-function Fn.getActiveMapWaypoints()
-    if not S.cachedMapWaypoints or #S.cachedMapWaypoints < 2 or (os.clock() - S.lastMapScanTime) > 3 then
-        S.cachedMapWaypoints, S.cachedPathSourceLabel = Fn.discoverStrictMapWaypoints()
-        S.lastMapScanTime = os.clock()
+function Fn.getFullLabel(inst)
+    if not inst then return "Unknown" end
+    local ok, full = pcall(function() return inst:GetFullName() end)
+    if ok and full then
+        return full:gsub("^Workspace%.", "")
     end
+    return inst.Name
+end
+
+function Fn.findSpawnAndBaseParts(playerPos)
+    local spawnPos, basePos
+    local roots = {}
+    for _, name in ipairs({ "_BASES", "_MAP", "Map" }) do
+        local r = workspace:FindFirstChild(name)
+        if r then table.insert(roots, r) end
+    end
+    table.insert(roots, workspace)
+    for _, root in ipairs(roots) do
+        if root then
+            for _, obj in ipairs(root:GetDescendants()) do
+                if obj:IsA("BasePart") and not Fn.isInsideIgnoredAncestor(obj) then
+                    local n = obj.Name:lower()
+                    if not spawnPos and (n:find("enemyspawn") or n:find("mobspawn") or n == "spawn" or n == "start" or n:find("portal_spawn")) then
+                        if not playerPos or (obj.Position - playerPos).Magnitude < 550 then
+                            spawnPos = obj.Position
+                        end
+                    elseif not basePos and (n == "base" or n == "goal" or n == "end" or n == "final" or n:find("nexus") or n:find("crystal") or n:find("core")) then
+                        if not playerPos or (obj.Position - playerPos).Magnitude < 550 then
+                            basePos = obj.Position
+                        end
+                    end
+                end
+            end
+            if spawnPos and basePos then break end
+        end
+    end
+    return spawnPos, basePos
+end
+
+function Fn.orientChainSpawnToBase(chain, spawnPos, basePos)
+    if #chain < 2 then return chain end
+    local firstPt, lastPt = chain[1], chain[#chain]
+    local shouldReverse = false
+    if spawnPos and basePos then
+        local normalScore = (firstPt - spawnPos).Magnitude + (lastPt - basePos).Magnitude
+        local revScore = (lastPt - spawnPos).Magnitude + (firstPt - basePos).Magnitude
+        shouldReverse = (revScore + 5) < normalScore
+    elseif spawnPos then
+        shouldReverse = (lastPt - spawnPos).Magnitude + 5 < (firstPt - spawnPos).Magnitude
+    elseif basePos then
+        shouldReverse = (firstPt - basePos).Magnitude + 5 < (lastPt - basePos).Magnitude
+    end
+    if shouldReverse then
+        local rev = {}
+        for i = #chain, 1, -1 do
+            table.insert(rev, chain[i])
+        end
+        return rev
+    end
+    return chain
+end
+
+function Fn.collectNumberedWaypoints(container, playerPos)
+    local entries = {}
+    local startPos, endPos = nil, nil
+
+    for _, child in ipairs(container:GetChildren()) do
+        if not Fn.isIgnoredPathContainer(child) then
+            local pos = Fn.extractPositionFromInstance(child)
+            if pos then
+                local rawName = child.Name
+                local lower = rawName:lower()
+                local numStr = rawName:match("^(%d+)$")
+                    or lower:match("^waypoint[%s_%-]*(%d+)$")
+                    or lower:match("^wp[%s_%-]*(%d+)$")
+                    or lower:match("^node[%s_%-]*(%d+)$")
+                    or lower:match("^point[%s_%-]*(%d+)$")
+                    or lower:match("^pt[%s_%-]*(%d+)$")
+                    or lower:match("^path[%s_%-]*(%d+)$")
+                    or lower:match("^lane[%s_%-]*(%d+)$")
+                    or lower:match("^turn[%s_%-]*(%d+)$")
+                    or lower:match("^corner[%s_%-]*(%d+)$")
+                    or lower:match("^step[%s_%-]*(%d+)$")
+                    or lower:match("^part[%s_%-]*(%d+)$")
+                    or lower:match("^p(%d+)$")
+                local idx = tonumber(numStr)
+                if idx and idx >= 0 and idx <= 500 then
+                    table.insert(entries, { idx = idx, pos = pos })
+                elseif lower == "spawn" or lower == "start" or lower == "enemyspawn" then
+                    startPos = pos
+                elseif lower == "end" or lower == "final" or lower == "goal" or lower == "base" then
+                    endPos = pos
+                end
+            end
+        end
+    end
+
+    if #entries < 2 then return nil end
+
+    -- Sort numerically (handles 0-indexed, 1-indexed, and sparse numbers)
+    table.sort(entries, function(a, b) return a.idx < b.idx end)
+
+    local uniqueIdx = {}
+    local chain = {}
+    if startPos then table.insert(chain, startPos) end
+    for _, e in ipairs(entries) do
+        if not uniqueIdx[e.idx] then
+            uniqueIdx[e.idx] = true
+            table.insert(chain, e.pos)
+        end
+    end
+    if endPos then table.insert(chain, endPos) end
+
+    chain = Fn.dedupeAndCleanChain(chain)
+    if #chain >= 2 and Fn.validateWaypointChain(chain, playerPos, 260) then
+        return chain
+    end
+    return nil
+end
+
+function Fn.collectLinkedObjectWaypoints(container, playerPos)
+    local allNodes = {}
+    local hasIncoming = {}
+    local nextMap = {}
+
+    for _, child in ipairs(container:GetChildren()) do
+        local pos = Fn.extractPositionFromInstance(child)
+        if pos then
+            local nextObj = child:FindFirstChild("Next")
+                or child:FindFirstChild("NextWaypoint")
+                or child:FindFirstChild("NextNode")
+                or child:FindFirstChild("Target")
+            if nextObj and nextObj:IsA("ObjectValue") and nextObj.Value then
+                allNodes[child] = pos
+                nextMap[child] = nextObj.Value
+                hasIncoming[nextObj.Value] = true
+            end
+        end
+    end
+
+    local head = nil
+    for node in pairs(allNodes) do
+        if not hasIncoming[node] then
+            head = node
+            break
+        end
+    end
+    if not head then return nil end
+
+    local chain, visited = {}, {}
+    local cur = head
+    local safety = 0
+    while cur and not visited[cur] and safety < 250 do
+        visited[cur] = true
+        local p = Fn.extractPositionFromInstance(cur)
+        if p then table.insert(chain, p) end
+        cur = nextMap[cur]
+        safety += 1
+    end
+
+    chain = Fn.dedupeAndCleanChain(chain)
+    if #chain >= 3 and Fn.validateWaypointChain(chain, playerPos, 260) then
+        return chain
+    end
+    return nil
+end
+
+function Fn.collectBeamPathCandidates(playerPos, spawnPos, basePos)
+    local beams = {}
+    for _, obj in ipairs(workspace:GetDescendants()) do
+        if obj:IsA("Beam") and obj.Enabled and obj.Attachment0 and obj.Attachment1 then
+            if not Fn.isInsideIgnoredAncestor(obj) then
+                local p0 = Fn.extractPositionFromInstance(obj.Attachment0)
+                local p1 = Fn.extractPositionFromInstance(obj.Attachment1)
+                if p0 and p1 then
+                    local dist = (p1 - p0).Magnitude
+                    local vertDelta = math.abs(p1.Y - p0.Y)
+                    -- Filter out vertical beams/lasers; keep ground-following track beams
+                    if dist >= 2.0 and dist <= 220 and vertDelta <= 28 then
+                        local aff = Fn.computeNameAffinityScore(obj)
+                        if aff >= -20 then
+                            table.insert(beams, {
+                                beam = obj,
+                                a0 = obj.Attachment0,
+                                a1 = obj.Attachment1,
+                                p0 = p0,
+                                p1 = p1,
+                                aff = aff,
+                                parent = obj.Parent
+                            })
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    if #beams < 2 then return {} end
+
+    -- Group beams connected by shared Attachment OR close endpoint (< 3.5 studs)
+    local used = {}
+    local candidates = {}
+
+    for i = 1, #beams do
+        if not used[i] then
+            local comp = {}
+            local queue = { i }
+            used[i] = true
+            while #queue > 0 do
+                local idx = table.remove(queue, 1)
+                local cur = beams[idx]
+                table.insert(comp, cur)
+                for j = 1, #beams do
+                    if not used[j] then
+                        local nxt = beams[j]
+                        local connected = (cur.a0 == nxt.a0 or cur.a0 == nxt.a1 or cur.a1 == nxt.a0 or cur.a1 == nxt.a1)
+                            or ((cur.p0 - nxt.p0).Magnitude < 3.5)
+                            or ((cur.p0 - nxt.p1).Magnitude < 3.5)
+                            or ((cur.p1 - nxt.p0).Magnitude < 3.5)
+                            or ((cur.p1 - nxt.p1).Magnitude < 3.5)
+                        if connected then
+                            used[j] = true
+                            table.insert(queue, j)
+                        end
+                    end
+                end
+            end
+
+            if #comp >= 2 then
+                -- Build directed/undirected polyline walk starting from an open end
+                local segUsed = {}
+                local degCount = {}
+                for k, seg in ipairs(comp) do
+                    local d0, d1 = 0, 0
+                    for m, other in ipairs(comp) do
+                        if k ~= m then
+                            if seg.a0 == other.a0 or seg.a0 == other.a1 or (seg.p0 - other.p0).Magnitude < 3.5 or (seg.p0 - other.p1).Magnitude < 3.5 then
+                                d0 += 1
+                            end
+                            if seg.a1 == other.a0 or seg.a1 == other.a1 or (seg.p1 - other.p0).Magnitude < 3.5 or (seg.p1 - other.p1).Magnitude < 3.5 then
+                                d1 += 1
+                            end
+                        end
+                    end
+                    degCount[k] = { d0 = d0, d1 = d1 }
+                end
+
+                local startSegIdx, startAtA1 = 1, false
+                for k, deg in pairs(degCount) do
+                    if deg.d0 == 0 then
+                        startSegIdx, startAtA1 = k, false
+                        break
+                    elseif deg.d1 == 0 then
+                        startSegIdx, startAtA1 = k, true
+                        break
+                    end
+                end
+
+                local chain = {}
+                local firstSeg = comp[startSegIdx]
+                segUsed[startSegIdx] = true
+                if startAtA1 then
+                    table.insert(chain, firstSeg.p1)
+                    table.insert(chain, firstSeg.p0)
+                else
+                    table.insert(chain, firstSeg.p0)
+                    table.insert(chain, firstSeg.p1)
+                end
+
+                local safety = 0
+                while safety < 200 do
+                    safety += 1
+                    local tail = chain[#chain]
+                    local bestIdx, bestDist, bestOtherEnd = nil, 4.0, nil
+                    for k, seg in ipairs(comp) do
+                        if not segUsed[k] then
+                            local d0 = (seg.p0 - tail).Magnitude
+                            local d1 = (seg.p1 - tail).Magnitude
+                            if d0 < bestDist then
+                                bestDist, bestIdx, bestOtherEnd = d0, k, seg.p1
+                            end
+                            if d1 < bestDist then
+                                bestDist, bestIdx, bestOtherEnd = d1, k, seg.p0
+                            end
+                        end
+                    end
+                    if not bestIdx then break end
+                    segUsed[bestIdx] = true
+                    table.insert(chain, bestOtherEnd)
+                end
+
+                chain = Fn.dedupeAndCleanChain(chain)
+                local totalLen = Fn.getChainLength(chain)
+                if #chain >= 3 and totalLen >= 25 and Fn.validateWaypointChain(chain, playerPos, 220) then
+                    chain = Fn.orientChainSpawnToBase(chain, spawnPos, basePos)
+                    local avgAff = 0
+                    for _, seg in ipairs(comp) do avgAff += seg.aff end
+                    avgAff = avgAff / #comp
+                    table.insert(candidates, {
+                        points = chain,
+                        source = "Beam Line: " .. (comp[1].parent and comp[1].parent.Name or "Unknown"),
+                        priority = 2,
+                        score = (avgAff * 2) + math.min(totalLen, 400) * 0.25 + (#chain * 4),
+                        length = totalLen
+                    })
+                end
+            end
+        end
+    end
+
+    return candidates
+end
+
+function Fn.chainUnnumberedPartsGreedy(partsList, spawnPos, basePos)
+    if #partsList < 3 then return nil end
+
+    -- Pick starting part closest to spawnPos, or farthest from basePos, or extreme endpoint
+    local startIdx = 1
+    if spawnPos then
+        local bestD = math.huge
+        for i, pt in ipairs(partsList) do
+            local d = (pt - spawnPos).Magnitude
+            if d < bestD then bestD, startIdx = d, i end
+        end
+    elseif basePos then
+        local bestD = -1
+        for i, pt in ipairs(partsList) do
+            local d = (pt - basePos).Magnitude
+            if d > bestD then bestD, startIdx = d, i end
+        end
+    else
+        -- Choose point with greatest min-distance to rest / farthest from centroid
+        local cx, cy, cz = 0, 0, 0
+        for _, pt in ipairs(partsList) do
+            cx += pt.X; cy += pt.Y; cz += pt.Z
+        end
+        local centroid = Vector3.new(cx / #partsList, cy / #partsList, cz / #partsList)
+        local bestD = -1
+        for i, pt in ipairs(partsList) do
+            local d = (pt - centroid).Magnitude
+            if d > bestD then bestD, startIdx = d, i end
+        end
+    end
+
+    local used = { [startIdx] = true }
+    local chain = { partsList[startIdx] }
+    while #chain < #partsList and #chain < 150 do
+        local tail = chain[#chain]
+        local bestIdx, bestDist = nil, 95
+        for i, pt in ipairs(partsList) do
+            if not used[i] then
+                local d = (pt - tail).Magnitude
+                if d >= 1.5 and d < bestDist then
+                    bestDist, bestIdx = d, i
+                end
+            end
+        end
+        if not bestIdx then break end
+        used[bestIdx] = true
+        table.insert(chain, partsList[bestIdx])
+    end
+
+    return Fn.dedupeAndCleanChain(chain)
+end
+
+function Fn.collectNamedVisualPathCandidates(playerPos, spawnPos, basePos)
+    local candidates = {}
+    local roots = {}
+    for _, name in ipairs({ "_BASES", "_MAP", "Map" }) do
+        local r = workspace:FindFirstChild(name)
+        if r then table.insert(roots, r) end
+    end
+    local checked = {}
+
+    local function inspectContainer(container)
+        if checked[container] or Fn.isInsideIgnoredAncestor(container) then return end
+        checked[container] = true
+
+        local n = container.Name:lower()
+        local isPathContainer = n:find("path") or n:find("lane") or n:find("road")
+            or n:find("waypoint") or n:find("track") or n:find("arrow") or n:find("route")
+        if not isPathContainer then return end
+
+        local pts = {}
+        for _, child in ipairs(container:GetChildren()) do
+            if child:IsA("BasePart") or child:IsA("Attachment") then
+                local pos = Fn.extractPositionFromInstance(child)
+                if pos then table.insert(pts, pos) end
+            end
+        end
+        if #pts >= 3 and #pts <= 200 then
+            local chain = Fn.chainUnnumberedPartsGreedy(pts, spawnPos, basePos)
+            if chain and #chain >= 3 then
+                local totalLen = Fn.getChainLength(chain)
+                if totalLen >= 25 and Fn.validateWaypointChain(chain, playerPos, 110) then
+                    chain = Fn.orientChainSpawnToBase(chain, spawnPos, basePos)
+                    table.insert(candidates, {
+                        points = chain,
+                        source = "Visual Path: " .. Fn.getFullLabel(container),
+                        priority = 3,
+                        score = (Fn.computeNameAffinityScore(container) * 1.5) + math.min(totalLen, 350) * 0.2 + (#chain * 3),
+                        length = totalLen
+                    })
+                end
+            end
+        end
+    end
+
+    for _, root in ipairs(roots) do
+        if root then
+            inspectContainer(root)
+            for _, desc in ipairs(root:GetDescendants()) do
+                if desc:IsA("Folder") or desc:IsA("Model") then
+                    inspectContainer(desc)
+                end
+            end
+        end
+    end
+
+    return candidates
+end
+
+function Fn.collectAllPathCandidates()
+    local hrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+    local playerPos = hrp and hrp.Position or nil
+    local spawnPos, basePos = Fn.findSpawnAndBaseParts(playerPos)
+    local allCandidates = {}
+    local seenContainers = {}
+
+    local searchRoots = {}
+    for _, name in ipairs({ "_BASES", "_MAP_CONFIG", "_MAP", "Map" }) do
+        local r = workspace:FindFirstChild(name)
+        if r then table.insert(searchRoots, r) end
+    end
+    table.insert(searchRoots, workspace)
+
+    -- Priority 1: Numbered & Linked Waypoint Containers (lanes, waypoints, _BASES, _MAP)
+    for rootIdx, root in ipairs(searchRoots) do
+        if root then
+            local function checkContainer(container)
+                if seenContainers[container] or Fn.isInsideIgnoredAncestor(container) then return end
+                seenContainers[container] = true
+                local aff = Fn.computeNameAffinityScore(container)
+
+                local chain = Fn.collectNumberedWaypoints(container, playerPos)
+                if chain then
+                    local totalLen = Fn.getChainLength(chain)
+                    if totalLen >= 12 and aff >= -20 then
+                        chain = Fn.orientChainSpawnToBase(chain, spawnPos, basePos)
+                        table.insert(allCandidates, {
+                            points = chain,
+                            source = "Nodes: " .. Fn.getFullLabel(container),
+                            priority = 1,
+                            score = (aff * 2.5) + (root ~= workspace and 40 or 0) + math.min(#chain, 40) * 3 + math.min(totalLen, 400) * 0.1,
+                            length = totalLen
+                        })
+                    end
+                end
+
+                local linked = Fn.collectLinkedObjectWaypoints(container, playerPos)
+                if linked then
+                    local totalLen = Fn.getChainLength(linked)
+                    if totalLen >= 12 then
+                        linked = Fn.orientChainSpawnToBase(linked, spawnPos, basePos)
+                        table.insert(allCandidates, {
+                            points = linked,
+                            source = "Linked Nodes: " .. Fn.getFullLabel(container),
+                            priority = 1,
+                            score = (aff * 2.5) + 50 + math.min(#linked, 40) * 3,
+                            length = totalLen
+                        })
+                    end
+                end
+            end
+
+            checkContainer(root)
+            for _, desc in ipairs(root:GetDescendants()) do
+                if desc:IsA("Folder") or desc:IsA("Model") then
+                    checkContainer(desc)
+                end
+            end
+
+            -- Stop scanning entire workspace if we already found a strong official AA lane/waypoint folder
+            local hasStrong = false
+            for _, cand in ipairs(allCandidates) do
+                if cand.priority == 1 and cand.score >= 85 then
+                    hasStrong = true
+                    break
+                end
+            end
+            if hasStrong then break end
+        end
+    end
+
+    -- Priority 2: Connected Beam Path Lines (reads glowing cyan/neon floor paths directly!)
+    local beamCands = Fn.collectBeamPathCandidates(playerPos, spawnPos, basePos)
+    for _, cand in ipairs(beamCands) do
+        table.insert(allCandidates, cand)
+    end
+
+    -- Priority 3: Named visual path part folders
+    local visualCands = Fn.collectNamedVisualPathCandidates(playerPos, spawnPos, basePos)
+    for _, cand in ipairs(visualCands) do
+        table.insert(allCandidates, cand)
+    end
+
+    -- Priority 4: Continuous live enemy trail (never jumps between respawns)
+    local trailToUse = (#S.bestLiveEnemyTrail >= #S.liveEnemyTrail) and S.bestLiveEnemyTrail or S.liveEnemyTrail
+    if #trailToUse >= 3 and Fn.validateWaypointChain(trailToUse, playerPos, 90) then
+        local totalLen = Fn.getChainLength(trailToUse)
+        if totalLen >= 10 then
+            local cleanTrail = Fn.orientChainSpawnToBase(Fn.dedupeAndCleanChain(trailToUse), spawnPos, basePos)
+            table.insert(allCandidates, {
+                points = cleanTrail,
+                source = "Live Enemy Trail",
+                priority = 4,
+                score = math.min(totalLen, 400) * 0.3 + (#cleanTrail * 2),
+                length = totalLen
+            })
+        end
+    end
+
+    -- Priority 5: Spawn -> Base last resort fallback
+    if spawnPos and basePos and (spawnPos - basePos).Magnitude > 12 and (spawnPos - basePos).Magnitude < 500 then
+        table.insert(allCandidates, {
+            points = { spawnPos, basePos },
+            source = "Spawn -> Base (Fallback)",
+            priority = 5,
+            score = 0,
+            length = (spawnPos - basePos).Magnitude
+        })
+    end
+
+    table.sort(allCandidates, function(a, b)
+        if a.priority ~= b.priority then
+            return a.priority < b.priority
+        end
+        return a.score > b.score
+    end)
+
+    return allCandidates
+end
+
+function Fn.discoverStrictMapWaypoints()
+    local ok, cands = pcall(Fn.collectAllPathCandidates)
+    if ok and cands and cands[1] then
+        local best = cands[1]
+        return best.points, best.source, best.priority
+    end
+    return nil, "Waiting for Wave / Path...", 99
+end
+
+function Fn.printPathDiagnostics()
+    local ok, cands = pcall(Fn.collectAllPathCandidates)
+    print(string.format("[AA Unified Hub %s] === Live Path Diagnostics ===", SCRIPT_VERSION))
+    if not ok or not cands or #cands == 0 then
+        print("[AA Unified Hub] No path candidates found yet. Try waiting for enemies to spawn.")
+        return
+    end
+    local maxShow = math.min(#cands, 8)
+    for i = 1, maxShow do
+        local c = cands[i]
+        print(string.format(
+            "  #%d [P%d | score=%.1f] %s — %d pts (%.1f studs)",
+            i, c.priority, c.score, c.source, #c.points, c.length or 0
+        ))
+    end
+    print(string.format("  Active Anchor: %d%% | Current Units: %d (All: %d) | Yen: %d",
+        S.activePathPercent, Fn.countMyPlacedUnits(), Fn.countAllPlacedUnits(), Fn.getCurrentYen()))
+end
+
+function Fn.getActiveMapWaypoints(forceRefresh)
+    local now = os.clock()
+    local needScan = forceRefresh
+        or (not S.cachedMapWaypoints)
+        or (#S.cachedMapWaypoints < 2)
+        or (S.cachedPathPriority >= 4 and (now - S.lastMapScanTime) > 2.5)
+        or ((now - S.lastMapScanTime) > 6.0)
+
+    if needScan then
+        local pts, src, prio = Fn.discoverStrictMapWaypoints()
+        if pts and #pts >= 2 then
+            -- Never replace a strong static path (P1-P3) with a weaker fallback (P4-P5)
+            local shouldAccept = forceRefresh
+                or (not S.cachedMapWaypoints)
+                or (prio < S.cachedPathPriority)
+                or (prio == S.cachedPathPriority and prio ~= 4)
+                or (prio == 4 and #pts >= (#S.cachedMapWaypoints + 2))
+            if shouldAccept then
+                if prio < S.cachedPathPriority then
+                    S.activePathPercent = Config.PathPercent
+                    S.crowdedStepAttempts = 0
+                    S.rejectedPocketCoords = {}
+                    S.anchorConsecutiveBlocked = 0
+                end
+                S.cachedMapWaypoints = pts
+                S.cachedPathSourceLabel = src
+                S.cachedPathPriority = prio
+                Fn.updateSmartPathLine(pts)
+                Fn.updatePathDiagUI()
+            end
+        elseif not S.cachedMapWaypoints then
+            S.cachedPathSourceLabel = src
+            Fn.updatePathDiagUI()
+        end
+        S.lastMapScanTime = now
+    end
+
     return S.cachedMapWaypoints, S.cachedPathSourceLabel
+end
+
+function Fn.updateSmartPathLine(waypoints)
+    if not Fn.isInstanceAlive() or not Config.ShowPathMarker or not Config.ShowPathLine or not Fn.isInActiveMatch() then
+        Fn.destroyPathLine()
+        return
+    end
+    if not waypoints or #waypoints < 2 then
+        Fn.destroyPathLine()
+        return
+    end
+
+    local key = string.format("%d|%.1f,%.1f,%.1f|%.1f,%.1f,%.1f",
+        #waypoints,
+        waypoints[1].X, waypoints[1].Y, waypoints[1].Z,
+        waypoints[#waypoints].X, waypoints[#waypoints].Y, waypoints[#waypoints].Z
+    )
+    if key == S.LastDrawnPathKey and S.PathLineFolder and S.PathLineFolder.Parent then
+        return
+    end
+
+    Fn.destroyPathLine()
+    local folder = Instance.new("Folder")
+    folder.Name = "AA_SmartPathLine"
+    folder.Parent = workspace
+    S.PathLineFolder = folder
+    S.LastDrawnPathKey = key
+
+    local maxSegs = math.min(#waypoints - 1, 60)
+    local step = math.max(1, (#waypoints - 1) / maxSegs)
+    local prevPt = waypoints[1]
+    local drawn = 0
+    local i = 1 + step
+    while drawn < maxSegs do
+        local idx = math.min(#waypoints, math.floor(i + 0.5))
+        local curPt = waypoints[idx]
+        local delta = curPt - prevPt
+        local len = delta.Magnitude
+        if len >= 0.5 then
+            local seg = Instance.new("Part")
+            seg.Name = "Seg"
+            seg.Anchored = true
+            seg.CanCollide = false
+            seg.CanTouch = false
+            seg.CanQuery = false
+            seg.Material = Enum.Material.Neon
+            seg.Color = Color3.fromRGB(0, 255, 160)
+            seg.Transparency = 0.45
+            seg.Size = Vector3.new(0.45, 0.25, len)
+            seg.CFrame = CFrame.lookAt(prevPt:Lerp(curPt, 0.5) + Vector3.new(0, 0.45, 0), curPt + Vector3.new(0, 0.45, 0))
+            seg.Parent = folder
+            prevPt = curPt
+            drawn += 1
+        end
+        if idx >= #waypoints then break end
+        i += step
+    end
 end
 
 function Fn.updateSmartPathMarker(targetPos)
@@ -2220,10 +3056,17 @@ function Fn.updateSmartPathMarker(targetPos)
         return
     end
 
+    if Config.ShowPathLine and S.cachedMapWaypoints then
+        Fn.updateSmartPathLine(S.cachedMapWaypoints)
+    else
+        Fn.destroyPathLine()
+    end
+
     local diameter = math.clamp(tonumber(Config.MarkerSize) or 10, 2, 40)
 
     if not S.PathMarkerPart or not S.PathMarkerPart.Parent then
-        Fn.destroyPathMarker()
+        local existing = workspace:FindFirstChild("AA_SmartPathMarker")
+        if existing then pcall(function() existing:Destroy() end) end
         local marker = Instance.new("Part")
         marker.Name = "AA_SmartPathMarker"
         marker.Shape = Enum.PartType.Cylinder
@@ -2242,12 +3085,27 @@ function Fn.updateSmartPathMarker(targetPos)
     S.PathMarkerPart.CFrame = CFrame.new(posToUse + Vector3.new(0, 0.35, 0)) * CFrame.Angles(0, 0, math.rad(90))
 end
 
-function Fn.isDebrisOrDecorativeProp(part)
-    if not part or not part:IsA("BasePart") then return true end
-    if not part.CanCollide or part.Transparency >= 0.95 then
+function Fn.isPathVisualIndicatorPart(part)
+    if not part or not part:IsA("BasePart") then return false end
+    if not part.CanCollide then return true end
+    if part.Transparency >= 0.85 then return true end
+    -- Thin glowing ribbon/line lying flat on the road (like Summer Event cyan guide line)
+    if part.Material == Enum.Material.Neon and part.Size.Y <= 0.75 then
         return true
     end
-    if part.Size.Magnitude < 4.5 then
+    local n = part.Name:lower()
+    if (n:find("line") or n:find("arrow") or n:find("guide") or n:find("indicator")) and part.Size.Y <= 0.8 then
+        return true
+    end
+    return false
+end
+
+function Fn.isDebrisOrDecorativeProp(part)
+    if not part or not part:IsA("BasePart") then return true end
+    if Fn.isPathVisualIndicatorPart(part) then
+        return true
+    end
+    if part.Size.Magnitude < 4.0 then
         return true
     end
 
@@ -2268,12 +3126,13 @@ function Fn.buildPlacementRaycastParams()
     local rayParams = RaycastParams.new()
     rayParams.FilterType = Enum.RaycastFilterType.Exclude
     local excludeList = {}
-    local unitsFolder = workspace:FindFirstChild("_UNITS") or workspace:FindFirstChild("Units")
+    local unitsFolder = Fn.getUnitsFolder()
     if unitsFolder then table.insert(excludeList, unitsFolder) end
-    local enemiesFolder = workspace:FindFirstChild("_ENEMIES") or workspace:FindFirstChild("Enemies")
+    local enemiesFolder = Fn.getEnemiesFolder()
     if enemiesFolder then table.insert(excludeList, enemiesFolder) end
     if LocalPlayer.Character then table.insert(excludeList, LocalPlayer.Character) end
     if S.PathMarkerPart then table.insert(excludeList, S.PathMarkerPart) end
+    if S.PathLineFolder then table.insert(excludeList, S.PathLineFolder) end
 
     for _, folderName in ipairs({ "Debris", "Effects", "VFX", "_EFFECTS", "Props" }) do
         local f = workspace:FindFirstChild(folderName, true)
@@ -2284,20 +3143,45 @@ function Fn.buildPlacementRaycastParams()
     return rayParams
 end
 
+function Fn.raycastSolidSurface(origin, direction, rayParams)
+    local curOrigin = origin
+    local remaining = direction.Magnitude
+    if remaining < 0.1 then return nil end
+    local unitDir = direction.Unit
+
+    for _ = 1, 5 do
+        local hit = workspace:Raycast(curOrigin, unitDir * remaining, rayParams)
+        if not hit then return nil end
+        if not Fn.isPathVisualIndicatorPart(hit.Instance) then
+            return hit
+        end
+        local step = (hit.Position - curOrigin).Magnitude + 0.15
+        remaining -= step
+        if remaining <= 0.1 then return nil end
+        curOrigin = hit.Position + (unitDir * 0.15)
+    end
+    return nil
+end
+
 function Fn.checkUnitObstructionAtPos(pos)
-    local unitsFolder = workspace:FindFirstChild("_UNITS") or workspace:FindFirstChild("Units")
+    local unitsFolder = Fn.getUnitsFolder()
     if not unitsFolder then return false, false end
 
     local blockedByOtherPlayer = false
     for _, unitModel in ipairs(unitsFolder:GetChildren()) do
-        local dist = (unitModel:GetPivot().Position - pos).Magnitude
-        local owned = Fn.isOwnedByLocalPlayer(unitModel)
-        local minSpacing = owned and 3.6 or 4.6
-        if dist < minSpacing then
-            if not owned then
-                blockedByOtherPlayer = true
+        if unitModel:IsA("Model") then
+            local ok, pivot = pcall(function() return unitModel:GetPivot().Position end)
+            if ok and pivot then
+                local dist = (pivot - pos).Magnitude
+                local owned = Fn.isOwnedByLocalPlayer(unitModel)
+                local minSpacing = owned and 3.0 or 4.2
+                if dist < minSpacing then
+                    if not owned then
+                        blockedByOtherPlayer = true
+                    end
+                    return true, blockedByOtherPlayer
+                end
             end
-            return true, blockedByOtherPlayer
         end
     end
     return false, false
@@ -2307,14 +3191,14 @@ function Fn.isRoadOrUnbuildablePart(part)
     if not part then return true end
     local n = part.Name:lower()
     if n:find("path") or n:find("road") or n:find("track") or n:find("waypoint")
-        or n:find("water") or n:find("lava") or n:find("void") or n:find("ocean")
+        or n:find("lava") or n:find("void") or n:find("ocean")
         or n:find("sea") or n:find("river") or n:find("barrier") or n:find("border")
         or n:find("bridge") or n:find("plank") then
         return true
     end
     if part.Parent then
         local pn = part.Parent.Name:lower()
-        if pn == "path" or pn == "paths" or pn == "road" or pn == "waypoints" or pn == "water" or pn == "bridge" then
+        if pn == "path" or pn == "paths" or pn == "road" or pn == "waypoints" or pn == "bridge" then
             return true
         end
     end
@@ -2327,7 +3211,7 @@ function Fn.hasClearLineToRoad(unitGroundPos, roadPoint, rayParams)
     local dir = toPos - fromPos
     if dir.Magnitude < 0.5 then return true end
 
-    local wallHit = workspace:Raycast(fromPos, dir, rayParams)
+    local wallHit = Fn.raycastSolidSurface(fromPos, dir, rayParams)
     if wallHit and wallHit.Instance and not Fn.isDebrisOrDecorativeProp(wallHit.Instance) and not Fn.isRoadOrUnbuildablePart(wallHit.Instance) then
         return false
     end
@@ -2371,16 +3255,14 @@ end
 function Fn.findBestPocketPositionAtPoint(pointOnPath, forwardDir, isHillUnit)
     local rayParams = Fn.buildPlacementRaycastParams()
 
-    local roadFloorHit = workspace:Raycast(pointOnPath + Vector3.new(0, 6, 0), Vector3.new(0, -16, 0), rayParams)
+    local roadFloorHit = Fn.raycastSolidSurface(pointOnPath + Vector3.new(0, 12, 0), Vector3.new(0, -28, 0), rayParams)
     local roadY = roadFloorHit and roadFloorHit.Position.Y or pointOnPath.Y
     local exactRoadAnchor = Vector3.new(pointOnPath.X, roadY, pointOnPath.Z)
 
-    Fn.updateSmartPathMarker(exactRoadAnchor)
-
     if roadFloorHit and roadFloorHit.Instance then
         local rn = roadFloorHit.Instance.Name:lower()
-        if rn:find("bridge") or rn:find("plank") or rn:find("water") then
-            return nil, false, "bridge_or_water"
+        if rn:find("bridge") or rn:find("plank") or rn:find("lava") or rn:find("void") then
+            return nil, false, "bridge_or_water", exactRoadAnchor
         end
     end
 
@@ -2397,15 +3279,15 @@ function Fn.findBestPocketPositionAtPoint(pointOnPath, forwardDir, isHillUnit)
     local sawDebrisOrWater = false
 
     if isHillUnit then
-        for radius = 4, Config.CliffSearchRadius, 3 do
+        for radius = 4, Config.CliffSearchRadius, 2.5 do
             for angleDeg = 0, 340, 20 do
                 local rad = math.rad(angleDeg)
                 local sampleXZ = exactRoadAnchor + Vector3.new(math.cos(rad) * radius, 0, math.sin(rad) * radius)
-                local hit = workspace:Raycast(Vector3.new(sampleXZ.X, roadY + 22, sampleXZ.Z), Vector3.new(0, -26, 0), rayParams)
+                local hit = Fn.raycastSolidSurface(Vector3.new(sampleXZ.X, roadY + 26, sampleXZ.Z), Vector3.new(0, -32, 0), rayParams)
 
-                if hit and hit.Instance and not Fn.isDebrisOrDecorativeProp(hit.Instance) and hit.Normal.Y >= 0.93 and not Fn.isRoadOrUnbuildablePart(hit.Instance) then
+                if hit and hit.Instance and not Fn.isDebrisOrDecorativeProp(hit.Instance) and hit.Normal.Y >= 0.92 and not Fn.isRoadOrUnbuildablePart(hit.Instance) then
                     local heightDiff = hit.Position.Y - roadY
-                    if heightDiff >= 3.2 and heightDiff <= 20.0 then
+                    if heightDiff >= 3.0 and heightDiff <= 24.0 then
                         local occupied, byOtherPlayer = Fn.checkUnitObstructionAtPos(hit.Position)
                         if byOtherPlayer then sawOtherPlayerUnit = true end
                         if not occupied and not Fn.isCoordRejected(hit.Position) then
@@ -2424,28 +3306,29 @@ function Fn.findBestPocketPositionAtPoint(pointOnPath, forwardDir, isHillUnit)
 
         if #candidates > 0 then
             table.sort(candidates, function(a, b) return a.dist < b.dist end)
-            return CFrame.new(candidates[1].pos), true, "none"
+            return CFrame.new(candidates[1].pos), true, "none", exactRoadAnchor
         end
     end
 
+    -- v4.9: Tight pocket clustering around the active path anchor so units stay grouped near the marker
+    local baseOffset = math.clamp(tonumber(Config.PathSideOffset) or 4.0, 2.5, 10.0)
     local sideDistances = {
-        Config.PathSideOffset,
-        Config.PathSideOffset + 2.5,
-        Config.PathSideOffset + 5.0,
-        Config.PathSideOffset + 7.5,
-        3.8
+        baseOffset,
+        baseOffset + 1.5,
+        baseOffset + 3.0,
+        math.max(2.6, baseOffset - 1.2)
     }
-    local alongOffsets = { 0, 2.5, -2.5, 5.0, -5.0 }
+    local alongOffsets = { 0, 2.0, -2.0, 4.0, -4.0 }
 
     for _, along in ipairs(alongOffsets) do
         for _, sideDist in ipairs(sideDistances) do
             for _, sideSign in ipairs({ 1, -1 }) do
                 local testXZ = exactRoadAnchor + (rightDir * (sideDist * sideSign)) + (flatDir * along)
-                local hit = workspace:Raycast(Vector3.new(testXZ.X, roadY + 7, testXZ.Z), Vector3.new(0, -14, 0), rayParams)
+                local hit = Fn.raycastSolidSurface(Vector3.new(testXZ.X, roadY + 10, testXZ.Z), Vector3.new(0, -20, 0), rayParams)
 
-                if hit and hit.Instance and not Fn.isDebrisOrDecorativeProp(hit.Instance) and hit.Normal.Y >= 0.94 then
+                if hit and hit.Instance and not Fn.isDebrisOrDecorativeProp(hit.Instance) and hit.Normal.Y >= 0.92 then
                     local elevDiff = math.abs(hit.Position.Y - roadY)
-                    if elevDiff <= 3.0 and not Fn.isRoadOrUnbuildablePart(hit.Instance) then
+                    if elevDiff <= 4.0 and not Fn.isRoadOrUnbuildablePart(hit.Instance) then
                         local occupied, byOtherPlayer = Fn.checkUnitObstructionAtPos(hit.Position)
                         if byOtherPlayer then sawOtherPlayerUnit = true end
 
@@ -2472,15 +3355,15 @@ function Fn.findBestPocketPositionAtPoint(pointOnPath, forwardDir, isHillUnit)
 
     if #candidates > 0 then
         table.sort(candidates, function(a, b) return a.dist < b.dist end)
-        return CFrame.new(candidates[1].pos), false, "none"
+        return CFrame.new(candidates[1].pos), false, "none", exactRoadAnchor
     end
 
     if sawOtherPlayerUnit then
-        return nil, false, "other_player"
+        return nil, false, "other_player", exactRoadAnchor
     elseif sawDebrisOrWater then
-        return nil, false, "bridge_or_water"
+        return nil, false, "bridge_or_water", exactRoadAnchor
     end
-    return nil, false, "blocked"
+    return nil, false, "blocked", exactRoadAnchor
 end
 
 function Fn.placeViaHotbarAndClick(unitInfo, worldPos)
@@ -2539,16 +3422,30 @@ function Fn.placeViaHotbarAndClick(unitInfo, worldPos)
     return true
 end
 
+function Fn.checkSpawnReplyReason(res)
+    local msg = ""
+    if type(res) == "string" then
+        msg = res:lower()
+    elseif type(res) == "table" then
+        msg = tostring(res.message or res.error or res.msg or ""):lower()
+    end
+    if msg == "" then return nil end
+    if msg:find("money") or msg:find("yen") or msg:find("cash") or msg:find("afford") or msg:find("enough") or msg:find("resource") then
+        return "insufficient_yen"
+    elseif msg:find("max") or msg:find("limit") then
+        return "max_cap"
+    end
+    return nil
+end
+
 function Fn.invokeSpawnUnitVerified(spawnRemote, unitInfo, spawnCFrame)
     if not spawnCFrame then return false, "invalid_spot" end
 
-    local beforeCount = Fn.countMyPlacedUnits()
     local uuid = type(unitInfo) == "table" and unitInfo.uuid or tostring(unitInfo)
     local slotIndex = type(unitInfo) == "table" and unitInfo.slotIndex or 1
-
-    local activeUUID = uuid
     local equipped = Fn.getEquippedUnitsInfo()
     local matchedEquipped = nil
+    local activeUUID = uuid
     for _, eq in ipairs(equipped) do
         if eq.uuid == uuid then
             matchedEquipped = eq
@@ -2558,6 +3455,34 @@ function Fn.invokeSpawnUnitVerified(spawnRemote, unitInfo, spawnCFrame)
     if not matchedEquipped and equipped[slotIndex] then
         matchedEquipped = equipped[slotIndex]
         activeUUID = matchedEquipped.uuid
+    end
+
+    local beforeYen = Fn.getCurrentYen()
+    local slotCost = (matchedEquipped and matchedEquipped.cost) or (type(unitInfo) == "table" and unitInfo.cost) or 0
+    if beforeYen > 0 and slotCost > 0 and beforeYen < slotCost then
+        return false, "insufficient_yen"
+    end
+
+    local beforeOwned = Fn.countMyPlacedUnits()
+    local beforeAll = Fn.countAllPlacedUnits()
+    local prevModels = {}
+    local unitsFolder = Fn.getUnitsFolder()
+    if unitsFolder then
+        for _, m in ipairs(unitsFolder:GetChildren()) do
+            if m:IsA("Model") then prevModels[m] = true end
+        end
+    end
+
+    local function confirmedPlaced()
+        if Fn.countMyPlacedUnits() > beforeOwned then return true end
+        local afterYen = Fn.getCurrentYen()
+        if beforeYen > 0 and afterYen < beforeYen and Fn.countAllPlacedUnits() > beforeAll then
+            return true
+        end
+        if Fn.hasNewUnitNearPosition(spawnCFrame.Position, 7.5, prevModels) then
+            return true
+        end
+        return false
     end
 
     local useHotbar = (matchedEquipped and matchedEquipped.useHotbarKey) or activeUUID:match("^SLOT_")
@@ -2571,35 +3496,37 @@ function Fn.invokeSpawnUnitVerified(spawnRemote, unitInfo, spawnCFrame)
                 return nil
             end
         end)
-        task.wait(0.18)
-        if Fn.countMyPlacedUnits() > beforeCount then
+        task.wait(0.2)
+        if confirmedPlaced() then
             return true, "none"
         end
-
-        if ok and type(res) == "string" then
-            local msg = res:lower()
-            if msg:find("money") or msg:find("yen") or msg:find("cash") or msg:find("afford") or msg:find("enough") then
-                return false, "insufficient_yen"
-            end
+        if ok then
+            local reason = Fn.checkSpawnReplyReason(res)
+            if reason then return false, reason end
         end
 
-        pcall(function()
+        local ok2, res2 = pcall(function()
             if spawnRemote:IsA("RemoteFunction") then
-                spawnRemote:InvokeServer(activeUUID, spawnCFrame, false)
+                return spawnRemote:InvokeServer(activeUUID, spawnCFrame, false)
             elseif spawnRemote:IsA("RemoteEvent") then
                 spawnRemote:FireServer(activeUUID, spawnCFrame, false)
+                return nil
             end
         end)
-        task.wait(0.18)
-        if Fn.countMyPlacedUnits() > beforeCount then
+        task.wait(0.2)
+        if confirmedPlaced() then
             return true, "none"
+        end
+        if ok2 then
+            local reason2 = Fn.checkSpawnReplyReason(res2)
+            if reason2 then return false, reason2 end
         end
     end
 
     local clickTargetInfo = matchedEquipped or { slotIndex = slotIndex }
     Fn.placeViaHotbarAndClick(clickTargetInfo, spawnCFrame.Position)
-    task.wait(0.18)
-    if Fn.countMyPlacedUnits() > beforeCount then
+    task.wait(0.2)
+    if confirmedPlaced() then
         return true, "none"
     end
 
@@ -2607,12 +3534,12 @@ function Fn.invokeSpawnUnitVerified(spawnRemote, unitInfo, spawnCFrame)
 end
 
 function Fn.findNearestOwnedUnit(posTable, maxDist)
-    local unitsFolder = workspace:FindFirstChild("_UNITS") or workspace:FindFirstChild("Units")
+    local unitsFolder = Fn.getUnitsFolder()
     if not unitsFolder or type(posTable) ~= "table" then return nil end
     local targetVec = Vector3.new(posTable[1], posTable[2], posTable[3])
     local closestModel, bestDist = nil, maxDist or 6.5
     for _, unitModel in ipairs(unitsFolder:GetChildren()) do
-        if Fn.isOwnedByLocalPlayer(unitModel) then
+        if unitModel:IsA("Model") and Fn.isOwnedByLocalPlayer(unitModel) then
             local dist = (unitModel:GetPivot().Position - targetVec).Magnitude
             if dist <= bestDist then
                 bestDist = dist
@@ -2756,11 +3683,11 @@ end
 function Fn.runAutoUpgrades(c2s)
     if not Config.AutoUpgrade or Fn.getCurrentWave() > Config.MaxUpgradeWave then return end
     local upgradeRemote = c2s:FindFirstChild("upgrade_unit_ingame") or c2s:FindFirstChild("upgrade_unit")
-    local unitsFolder = workspace:FindFirstChild("_UNITS") or workspace:FindFirstChild("Units")
+    local unitsFolder = Fn.getUnitsFolder()
     if upgradeRemote and unitsFolder then
         for _, unitModel in ipairs(unitsFolder:GetChildren()) do
             if not Fn.isInstanceAlive() or Config.Paused or not Config.AutoUpgrade then return end
-            if Fn.isOwnedByLocalPlayer(unitModel) then
+            if unitModel:IsA("Model") and Fn.isOwnedByLocalPlayer(unitModel) then
                 pcall(function()
                     if upgradeRemote:IsA("RemoteFunction") then upgradeRemote:InvokeServer(unitModel)
                     elseif upgradeRemote:IsA("RemoteEvent") then upgradeRemote:FireServer(unitModel) end
@@ -2779,16 +3706,24 @@ function Fn.runSmartPathPlacement()
         return
     end
 
-    local waypoints, pathSource = Fn.getActiveMapWaypoints()
+    local waypoints, pathSource = Fn.getActiveMapWaypoints(false)
     if not waypoints or #waypoints < 2 then
-        Fn.updateInGameStatus("Scanning map path (" .. pathSource .. ")...")
+        Fn.updateInGameStatus("Scanning map path (" .. tostring(pathSource) .. ")...")
+        Fn.updatePathDiagUI()
         return
     end
 
     local pointOnPath, forwardDir = Fn.getExactPointAtPathPercent(waypoints, S.activePathPercent)
     if not pointOnPath then return end
 
-    Fn.updateSmartPathMarker(pointOnPath)
+    local testGroundCFrame, _, testBlockReason, exactRoadAnchor = Fn.findBestPocketPositionAtPoint(pointOnPath, forwardDir, false)
+    local testHillCFrame = nil
+    if not testGroundCFrame then
+        testHillCFrame = Fn.findBestPocketPositionAtPoint(pointOnPath, forwardDir, true)
+    end
+
+    Fn.updateSmartPathMarker(exactRoadAnchor or pointOnPath)
+    Fn.updatePathDiagUI()
 
     if not Config.AutoPlace then
         Fn.updateInGameStatus(string.format(
@@ -2823,20 +3758,23 @@ function Fn.runSmartPathPlacement()
         return
     end
 
-    local testGroundCFrame, _, testBlockReason = Fn.findBestPocketPositionAtPoint(pointOnPath, forwardDir, false)
-    local testHillCFrame = Fn.findBestPocketPositionAtPoint(pointOnPath, forwardDir, true)
-
     if not testGroundCFrame and not testHillCFrame then
-        local oldPct = S.activePathPercent
-        local newPct = Fn.stepDownPathPercentOnCrowded()
-        local reasonLabel = (testBlockReason == "other_player") and "Occupied"
-            or ((testBlockReason == "bridge_or_water") and "Bridge/Water" or "Blocked")
-        Fn.updateInGameStatus(string.format("%s at %d%% -> %d%%", reasonLabel, oldPct, newPct))
-        local newPt = Fn.getExactPointAtPathPercent(waypoints, S.activePathPercent)
-        if newPt then
-            Fn.updateSmartPathMarker(newPt)
+        S.anchorConsecutiveBlocked += 1
+        if S.anchorConsecutiveBlocked >= 2 then
+            S.anchorConsecutiveBlocked = 0
+            local oldPct = S.activePathPercent
+            local newPct = Fn.stepDownPathPercentOnCrowded()
+            local reasonLabel = (testBlockReason == "other_player") and "Occupied"
+                or ((testBlockReason == "bridge_or_water") and "Bridge/Water" or "Blocked")
+            Fn.updateInGameStatus(string.format("%s at %d%% -> %d%%", reasonLabel, oldPct, newPct))
+            local newPt = Fn.getExactPointAtPathPercent(waypoints, S.activePathPercent)
+            if newPt then
+                Fn.updateSmartPathMarker(newPt)
+            end
         end
         return
+    else
+        S.anchorConsecutiveBlocked = 0
     end
 
     local spawnRemote = c2s:FindFirstChild("spawn_unit") or c2s:FindFirstChild("request_spawn_unit")
@@ -2863,44 +3801,61 @@ function Fn.runSmartPathPlacement()
             local spawnCFrame, placedOnCliff = Fn.findBestPocketPositionAtPoint(pointOnPath, forwardDir, wantHill)
 
             if not spawnCFrame then
-                local oldPct = S.activePathPercent
-                local newPct = Fn.stepDownPathPercentOnCrowded()
-                Fn.updateInGameStatus(string.format("Blocked at %d%% -> %d%%", oldPct, newPct))
-                break
+                -- Try opposite placement type only for this slot without immediately shifting the whole anchor
+                spawnCFrame, placedOnCliff = Fn.findBestPocketPositionAtPoint(pointOnPath, forwardDir, not wantHill)
+                if not spawnCFrame then
+                    local oldPct = S.activePathPercent
+                    local newPct = Fn.stepDownPathPercentOnCrowded()
+                    Fn.updateInGameStatus(string.format("No Spot at %d%% -> %d%%", oldPct, newPct))
+                    break
+                end
             end
 
             Fn.updateInGameStatus(string.format(
-                "%d%% — Slot %d (%d/%d)",
+                "%d%% — Slot %d (%d/%d) [%s]",
                 S.activePathPercent,
                 slotIdx,
                 S.smartPlacedCounts[slotIdx] + 1,
-                targetMax
+                targetMax,
+                placedOnCliff and "Cliff" or "Ground"
             ))
 
             local placedOk, failKind = Fn.invokeSpawnUnitVerified(spawnRemote, unitInfo, spawnCFrame)
             if placedOk then
                 S.smartPlacedCounts[slotIdx] += 1
                 S.slotConsecutiveFailsAfterPlace[slotIdx] = 0
+                S.slotSpotFails[slotIdx] = 0
+                S.slotHillOverrides[slotIdx] = placedOnCliff
                 Fn.updateInGameStatus(string.format(
-                    "Placed Slot %d (%d/%d) [%s]",
+                    "Placed Slot %d (%d/%d) [%s] @ %d%%",
                     slotIdx,
                     S.smartPlacedCounts[slotIdx],
                     targetMax,
-                    placedOnCliff and "Cliff" or "Ground"
+                    placedOnCliff and "Cliff" or "Ground",
+                    S.activePathPercent
                 ))
                 task.wait(0.2)
+            elseif failKind == "insufficient_yen" then
+                Fn.updateInGameStatus(string.format(
+                    "Waiting for Yen — Slot %d (%d/%d)",
+                    slotIdx,
+                    S.smartPlacedCounts[slotIdx],
+                    targetMax
+                ))
+            elseif failKind == "max_cap" then
+                S.slotCappedInGame[slotIdx] = true
             else
-                if failKind == "insufficient_yen" then
-                    Fn.updateInGameStatus(string.format(
-                        "Waiting for Yen — Slot %d (%d/%d)",
-                        slotIdx,
-                        S.smartPlacedCounts[slotIdx],
-                        targetMax
-                    ))
-                else
-                    Fn.recordRejectedCoord(spawnCFrame.Position)
-                    S.slotHillOverrides[slotIdx] = not wantHill
+                local spotFailCount = Fn.recordRejectedCoord(spawnCFrame.Position)
+                S.slotSpotFails[slotIdx] = (S.slotSpotFails[slotIdx] or 0) + 1
 
+                -- v4.9: Require 2 confirmed non-yen fails before flipping hill/ground override,
+                -- preventing wild scattering across roofs/lanes from a single laggy click
+                if S.slotSpotFails[slotIdx] >= 2 then
+                    S.slotHillOverrides[slotIdx] = not wantHill
+                    S.slotSpotFails[slotIdx] = 0
+                end
+
+                if spotFailCount >= 2 then
                     local altCFrame = Fn.findBestPocketPositionAtPoint(pointOnPath, forwardDir, not wantHill)
                     if not altCFrame then
                         local oldPct = S.activePathPercent
@@ -2908,12 +3863,12 @@ function Fn.runSmartPathPlacement()
                         Fn.updateInGameStatus(string.format("Unplaceable at %d%% -> %d%%", oldPct, newPct))
                         break
                     end
+                end
 
-                    if S.smartPlacedCounts[slotIdx] >= 1 then
-                        S.slotConsecutiveFailsAfterPlace[slotIdx] = (S.slotConsecutiveFailsAfterPlace[slotIdx] or 0) + 1
-                        if S.slotConsecutiveFailsAfterPlace[slotIdx] >= 5 and Fn.didGameShowMaxCapAlert() then
-                            S.slotCappedInGame[slotIdx] = true
-                        end
+                if S.smartPlacedCounts[slotIdx] >= 1 then
+                    S.slotConsecutiveFailsAfterPlace[slotIdx] = (S.slotConsecutiveFailsAfterPlace[slotIdx] or 0) + 1
+                    if S.slotConsecutiveFailsAfterPlace[slotIdx] >= 5 and Fn.didGameShowMaxCapAlert() then
+                        S.slotCappedInGame[slotIdx] = true
                     end
                 end
             end
@@ -2978,8 +3933,11 @@ function Fn.checkReplayScreen()
                 if Config.AutoReplay then
                     Fn.resetSmartPlacementTracking()
                     S.cachedMapWaypoints = nil
+                    S.cachedPathPriority = 99
                     S.liveEnemyTrail = {}
+                    S.bestLiveEnemyTrail = {}
                     S.trackedEnemyModel = nil
+                    Fn.destroyPathLine()
                     S.PlaybackStepIndex = 1
                     S.PlaybackStartTime = 0
                     S.MatchStartTime = os.clock()
@@ -3063,8 +4021,11 @@ function Fn.runMatchLoop()
         if inMatchNow and not S.wasInMatchLastTick then
             Fn.resetSmartPlacementTracking()
             S.cachedMapWaypoints = nil
+            S.cachedPathPriority = 99
             S.liveEnemyTrail = {}
+            S.bestLiveEnemyTrail = {}
             S.trackedEnemyModel = nil
+            Fn.destroyPathLine()
             S.PlaybackStepIndex = 1
             S.PlaybackStartTime = 0
             S.MatchStartTime = os.clock()
@@ -3131,16 +4092,16 @@ do
         end
     end
     if not Rayfield then
-        warn("[AA Unified Hub] Failed to fetch Rayfield UI library from both mirrors.")
+        warn("[AA Unified Hub " .. SCRIPT_VERSION .. "] Failed to fetch Rayfield UI library from both mirrors.")
         return
     end
 end
 if not Fn.isInstanceAlive() then return end
 
 local Window = Rayfield:CreateWindow({
-    Name = "Anime Adventures | Unified Hub",
-    LoadingTitle = "Anime Adventures Hub",
-    LoadingSubtitle = "Loading Macro & Automation Suite...",
+    Name = "Anime Adventures | Unified Hub " .. SCRIPT_VERSION,
+    LoadingTitle = "Anime Adventures Hub " .. SCRIPT_VERSION,
+    LoadingSubtitle = SCRIPT_VERSION .. " — Live Path Reader & Tight Smart Path...",
     ConfigurationSaving = {
         Enabled = true,
         FolderName = ROOT_FOLDER,
@@ -3222,10 +4183,10 @@ end
 local HomeTab = Window:CreateTab("Home", 4483362458)
 
 HomeTab:CreateSection("Status")
-S.HomeStatusTopLabel = HomeTab:CreateLabel("Session: 0m 00s  |  Features On: 6 / 8  |  State: Running")
+S.HomeStatusTopLabel = HomeTab:CreateLabel(SCRIPT_VERSION .. "  |  Session: 0m 00s  |  Features On: 6 / 9  |  State: Running")
 S.HomeStatusPerfLabel = HomeTab:CreateLabel("FPS: 60  |  Ping: 0 ms  |  Players: 1 / 12")
 S.LobbyStatusLabel = HomeTab:CreateLabel("Lobby Status: Initializing...")
-S.InGameStatusLabel = HomeTab:CreateLabel("Match Status: Ready")
+S.InGameStatusLabel = HomeTab:CreateLabel("Match Status: Ready (" .. SCRIPT_VERSION .. ")")
 
 HomeTab:CreateSection("Stats")
 S.HomeStatsLabel = HomeTab:CreateLabel("Runs: 0  |  Wave: 0  |  Units Placed: 0  |  Macro Steps: 0")
@@ -3263,7 +4224,9 @@ HomeTab:CreateButton({
         S.allUnitsPlacedLocked = false
         S.slotCappedInGame = {}
         S.slotConsecutiveFailsAfterPlace = {}
+        S.slotSpotFails = {}
         S.rejectedPocketCoords = {}
+        S.anchorConsecutiveBlocked = 0
         Fn.updateInGameStatus("Placement unlocked — re-checking slots")
     end
 })
@@ -3582,7 +4545,7 @@ S.OtherMapsAssignedLabel = MacroMapsTab:CreateLabel("Assigned: no maps assigned 
 Fn.updateOtherMapsAssignedUI()
 
 -- ============================================================================
--- TAB 4: AUTO PLAY & SMART PATH
+-- TAB 4: AUTO PLAY & SMART PATH (v4.9)
 -- ============================================================================
 local AutoPlayTab = Window:CreateTab("Auto Play", 4483362458)
 
@@ -3655,12 +4618,43 @@ for slotIdx = 1, 6 do
             Config.SlotMaxUnits[capturedSlot] = cleanInt
             S.slotCappedInGame[capturedSlot] = false
             S.slotConsecutiveFailsAfterPlace[capturedSlot] = 0
+            S.slotSpotFails[capturedSlot] = 0
             S.allUnitsPlacedLocked = false
         end
     })
 end
 
-AutoPlayTab:CreateSection("Path Distance & Marker Settings")
+AutoPlayTab:CreateSection("Live Path Distance & Marker Settings (v4.9)")
+
+S.PathDiagLabel = AutoPlayTab:CreateLabel("Path: Scanning...  |  Nodes: 0  |  Anchor: 20%")
+
+AutoPlayTab:CreateButton({
+    Name = "Re-Scan Live Path Now",
+    Callback = function()
+        S.cachedMapWaypoints = nil
+        S.cachedPathPriority = 99
+        S.activePathPercent = Config.PathPercent
+        S.rejectedPocketCoords = {}
+        S.anchorConsecutiveBlocked = 0
+        local pts, src = Fn.getActiveMapWaypoints(true)
+        if pts and #pts >= 2 then
+            local pt = Fn.getExactPointAtPathPercent(pts, S.activePathPercent)
+            if pt then Fn.updateSmartPathMarker(pt) end
+            Fn.updateInGameStatus("Locked path: " .. tostring(src))
+        else
+            Fn.updateInGameStatus("No static path yet — waiting for wave")
+        end
+        Fn.updatePathDiagUI()
+    end
+})
+
+AutoPlayTab:CreateButton({
+    Name = "Print Path Debug (F9)",
+    Callback = function()
+        Fn.printPathDiagnostics()
+        Fn.updateInGameStatus("Printed live path candidates to F9")
+    end
+})
 
 AutoPlayTab:CreateSlider({
     Name = "Path Placement Distance (%)",
@@ -3674,10 +4668,24 @@ AutoPlayTab:CreateSlider({
         S.activePathPercent = cleanPct
         S.crowdedStepAttempts = 0
         S.rejectedPocketCoords = {}
+        S.anchorConsecutiveBlocked = 0
         if not Config.Paused and S.cachedMapWaypoints then
             local pt = Fn.getExactPointAtPathPercent(S.cachedMapWaypoints, S.activePathPercent)
             if pt then Fn.updateSmartPathMarker(pt) end
         end
+        Fn.updatePathDiagUI()
+    end
+})
+
+AutoPlayTab:CreateSlider({
+    Name = "Path Side Offset (Studs)",
+    Range = { 2.5, 10 },
+    Increment = 0.5,
+    Suffix = "Studs",
+    CurrentValue = Config.PathSideOffset,
+    Callback = function(Value)
+        Config.PathSideOffset = math.clamp(tonumber(Value) or 4.0, 2.5, 10.0)
+        S.rejectedPocketCoords = {}
     end
 })
 
@@ -3713,6 +4721,20 @@ AutoPlayTab:CreateToggle({
             Fn.updateSmartPathMarker(S.LastMarkerPosition)
         else
             Fn.destroyPathMarker()
+        end
+    end
+})
+
+AutoPlayTab:CreateToggle({
+    Name = "Show Detected Path Line (Green)",
+    CurrentValue = Config.ShowPathLine,
+    Flag = "ShowPathLine",
+    Callback = function(Value)
+        Config.ShowPathLine = Value
+        if Value and S.cachedMapWaypoints then
+            Fn.updateSmartPathLine(S.cachedMapWaypoints)
+        else
+            Fn.destroyPathLine()
         end
     end
 })
@@ -3903,10 +4925,11 @@ SystemTab:CreateButton({
     Callback = function()
         Fn.sendDiscordWebhook(
             "Anime Adventures — Test Alert",
-            "Discord Webhook connected.",
+            "Discord Webhook connected (" .. SCRIPT_VERSION .. ").",
             5793266,
             {
-                { name = "Active AFK Mode", value = Config.ActiveFarmMode, inline = true }
+                { name = "Active AFK Mode", value = Config.ActiveFarmMode, inline = true },
+                { name = "Script Version", value = SCRIPT_VERSION, inline = true }
             }
         )
     end
@@ -4024,8 +5047,8 @@ task.spawn(function()
 
         pcall(function()
             S.HomeStatusTopLabel:Set(string.format(
-                "Session: %dm %02ds  |  Features On: %d / %d  |  State: %s",
-                mins, secs, activeCount, totalCount, stateText
+                "%s  |  Session: %dm %02ds  |  Features On: %d / %d  |  State: %s",
+                SCRIPT_VERSION, mins, secs, activeCount, totalCount, stateText
             ))
             S.HomeStatusPerfLabel:Set(string.format(
                 "FPS: %d  |  Ping: %d ms  |  Players: %d / %d",
@@ -4062,6 +5085,7 @@ if Config.SelectedMacroName and Config.SelectedMacroName ~= "--" then
     Fn.loadMacroFromFile(Config.SelectedMacroName)
 end
 Fn.updateOtherMapsAssignedUI()
+Fn.updatePathDiagUI()
 
 task.delay(0.8, function()
     if Fn.isInstanceAlive() and not Config.Paused and Config.ActiveFarmMode == "Summer Event" and Fn.isInLobby() then
